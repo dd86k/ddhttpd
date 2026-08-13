@@ -759,8 +759,11 @@ private:
         import std.socket : AddressFamily, Internet6Address, InternetAddress,
             ProtocolType, SocketOption, SocketOptionLevel, SocketType;
 
+        // druntime's winsock2 stops at the original Winsock 2 header and has
+        // no SOMAXCONN, so take the ws2def.h value: listen() reads it as
+        // "pick a sensible maximum" rather than as a literal queue length.
         version (Windows)
-            import core.sys.windows.winsock2 : SOMAXCONN;
+            enum SOMAXCONN = 0x7fff_ffff; // WinSock2.h
         else
             import core.sys.posix.sys.socket : SOMAXCONN;
 

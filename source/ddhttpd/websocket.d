@@ -16,6 +16,9 @@ enum WSOpcode : ubyte
     pong         = 0xA,
 }
 
+/// Direction WebSocketConnection.wait_socket blocks on.
+private enum WaitFor { read, write }
+
 /// A received WebSocket message, assembled from one or more frames.
 struct WSMessage
 {
@@ -205,8 +208,7 @@ private:
     version (Windows)
     {
         import core.sys.windows.winsock2 :
-            recv, send, WSAPoll, WSAGetLastError,
-            WSAEWOULDBLOCK, WSAEINTR, WSAPOLLFD, POLLRDNORM, POLLWRNORM;
+            recv, send, WSAGetLastError, WSAEWOULDBLOCK, WSAEINTR;
 
         static int sock_last_error() { return WSAGetLastError(); }
         static bool sock_would_block(int e) { return e == WSAEWOULDBLOCK; }
@@ -223,24 +225,36 @@ private:
         static bool sock_intr(int e)        { return e == EINTR; }
     }
 
-    void wait_socket(short events)
+    /// Block until the socket is ready in the given direction.
+    void wait_socket(WaitFor dir)
     {
         version (Windows)
         {
-            WSAPOLLFD pfd;
-            pfd.fd = sock;
-            pfd.events = events;
-            int pr = WSAPoll(&pfd, 1, -1);
+            // core.sys.windows.winsock2 exposes no WSAPoll. select is fine
+            // here: Windows fd_set is an array of SOCKETs rather than a
+            // bitmask indexed by descriptor, so FD_SETSIZE caps how many
+            // sockets a set holds, and this one only ever holds one.
+            import core.sys.windows.winsock2 : fd_set, FD_ZERO, FD_SET, select;
+
+            fd_set set = void;
+            FD_ZERO(&set);
+            FD_SET(sock, &set);
+
+            int pr = dir == WaitFor.read
+                ? select(0, &set, null, null, null)
+                : select(0, null, &set, null, null);
+            if (pr < 0 && sock_intr(sock_last_error()))
+                return;
             if (pr < 0)
-                throw new Exception("WebSocket poll failed");
+                throw new Exception("WebSocket select failed");
         }
         else
         {
             pollfd pfd;
             pfd.fd = sock;
-            pfd.events = events;
+            pfd.events = dir == WaitFor.read ? POLLIN : POLLOUT;
             int pr = poll(&pfd, 1, -1);
-            if (pr < 0 && errno == EINTR)
+            if (pr < 0 && sock_intr(sock_last_error()))
                 return;
             if (pr < 0)
                 throw new Exception("WebSocket poll failed");
@@ -279,8 +293,7 @@ private:
                 continue;
             if (sock_would_block(e))
             {
-                version (Windows) wait_socket(POLLRDNORM);
-                else              wait_socket(POLLIN);
+                wait_socket(WaitFor.read);
                 continue;
             }
             throw new Exception("WebSocket connection lost");
@@ -315,8 +328,7 @@ private:
                 continue;
             if (sock_would_block(e))
             {
-                version (Windows) wait_socket(POLLWRNORM);
-                else              wait_socket(POLLOUT);
+                wait_socket(WaitFor.write);
                 continue;
             }
             throw new Exception("WebSocket send failed");
