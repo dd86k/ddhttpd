@@ -1,10 +1,8 @@
 name "ddhttpd"
-description "Small HTTP Daemon using libmicrohttpd"
+description "Small embeddable HTTP daemon"
 authors "dd86k <dd@dax.moe>"
 copyright "Copyright © 2025, dd86k <dd@dax.moe>"
 license "BSL-1.0"
-
-dependency "bindbc-libmicrohttpd" repository="git+https://github.com/dd86k/bindbc-libmicrohttpd.git" version="3ea36df86d65994a75a9f192ec18e5a056e925d9"
 
 configuration "library" {
 	targetType "library"
@@ -18,22 +16,47 @@ configuration "sourceLibrary" {
 	targetType "sourceLibrary"
 }
 
-configuration "static-binding" {
+# HTTPS through OpenSSL 3, see HTTPServer.tls
+configuration "openssl" {
 	targetType "library"
-	versions "BindBC_Static"
-	libs "microhttpd"
+	versions "DDHTTPD_OpenSSL"
+	libs "ssl" "crypto" platform="posix"
+	libs "libssl" "libcrypto" platform="windows"
 }
 
 subPackage {
 	name "example-basic"
 	targetType "executable"
-	sourceFiles "examples/basic.d"
-	dependency "bindbc-libmicrohttpd" version="*"
+	sourcePaths
+	importPaths
+	mainSourceFile "examples/basic.d"
+	dependency "ddhttpd" version="*"
 }
 
 subPackage {
 	name "test-integration"
 	targetType "executable"
-	sourceFiles "tests/integration.d"
+	sourcePaths
+	importPaths
+	mainSourceFile "tests/integration.d"
 	dependency "ddhttpd" version="*"
+}
+
+subPackage {
+	name "test-protocol"
+	targetType "executable"
+	sourcePaths
+	importPaths
+	mainSourceFile "tests/protocol.d"
+	dependency "ddhttpd" version="*"
+}
+
+subPackage {
+	name "test-tls"
+	targetType "executable"
+	sourcePaths
+	importPaths
+	mainSourceFile "tests/tls.d"
+	dependency "ddhttpd" version="*"
+	subConfiguration "ddhttpd" "openssl"
 }

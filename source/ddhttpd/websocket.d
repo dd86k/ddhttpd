@@ -1,9 +1,10 @@
 module ddhttpd.websocket;
 
-import bindbc.libmicrohttpd;
 import core.atomic : atomicLoad, atomicStore;
-import core.memory : GC;
 import core.thread.osthread : Thread;
+import core.sync.mutex : Mutex;
+import ddhttpd.net : POLLIN, POLLOUT, waitSocket;
+import ddhttpd.transport;
 
 /// WebSocket frame opcodes per RFC 6455.
 enum WSOpcode : ubyte
@@ -15,9 +16,6 @@ enum WSOpcode : ubyte
     ping         = 0x9,
     pong         = 0xA,
 }
-
-/// Direction WebSocketConnection.wait_socket blocks on.
-private enum WaitFor { read, write }
 
 /// A received WebSocket message, assembled from one or more frames.
 struct WSMessage
@@ -115,19 +113,24 @@ struct WebSocketConnection
     string[string] params;
 
 package(ddhttpd):
-    this(MHD_socket sock_, MHD_UpgradeResponseHandle *urh_, const(ubyte)[] extra)
+    this(Transport io_, ubyte[] extra)
     {
-        sock = sock_;
-        urh  = urh_;
-        if (extra.length)
-            pending = extra.dup;
+        io = io_;
+        pending = extra;
+        sendLock = new Mutex;
+        version (DDHTTPD_OpenSSL)
+            if (io.tls)
+                tlsLock = new Mutex;
     }
 
 private:
-    MHD_socket                 sock;
-    MHD_UpgradeResponseHandle *urh;
-    ubyte[]                    pending; // data pre-buffered by MHD before the upgrade
-    shared bool                closed;
+    Transport   io;
+    ubyte[]     pending; // received past the upgrade request
+    shared bool closed;
+    /// Keeps frames sent from several threads whole
+    Mutex       sendLock;
+    /// Serializes TLS session calls, null without TLS. Taken after sendLock.
+    Mutex       tlsLock;
 
     private struct WSFrame
     {
@@ -164,9 +167,12 @@ private:
             hlen = 10;
         }
 
+        sendLock.lock();
+        scope(exit) sendLock.unlock();
         send_all(hdr[0 .. hlen]);
         if (payload.length)
             send_all(payload);
+        flush_all();
     }
 
     WSFrame recv_frame()
@@ -205,62 +211,7 @@ private:
         return WSFrame(fin, opcode, payload);
     }
 
-    version (Windows)
-    {
-        import core.sys.windows.winsock2 :
-            recv, send, WSAGetLastError, WSAEWOULDBLOCK, WSAEINTR;
-
-        static int sock_last_error() { return WSAGetLastError(); }
-        static bool sock_would_block(int e) { return e == WSAEWOULDBLOCK; }
-        static bool sock_intr(int e)        { return e == WSAEINTR; }
-    }
-    else
-    {
-        import core.sys.posix.sys.socket : recv, send;
-        import core.sys.posix.poll : pollfd, poll, POLLIN, POLLOUT;
-        import core.stdc.errno : errno, EAGAIN, EWOULDBLOCK, EINTR;
-
-        static int sock_last_error() { return errno; }
-        static bool sock_would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
-        static bool sock_intr(int e)        { return e == EINTR; }
-    }
-
-    /// Block until the socket is ready in the given direction.
-    void wait_socket(WaitFor dir)
-    {
-        version (Windows)
-        {
-            // core.sys.windows.winsock2 exposes no WSAPoll. select is fine
-            // here: Windows fd_set is an array of SOCKETs rather than a
-            // bitmask indexed by descriptor, so FD_SETSIZE caps how many
-            // sockets a set holds, and this one only ever holds one.
-            import core.sys.windows.winsock2 : fd_set, FD_ZERO, FD_SET, select;
-
-            fd_set set = void;
-            FD_ZERO(&set);
-            FD_SET(sock, &set);
-
-            int pr = dir == WaitFor.read
-                ? select(0, &set, null, null, null)
-                : select(0, null, &set, null, null);
-            if (pr < 0 && sock_intr(sock_last_error()))
-                return;
-            if (pr < 0)
-                throw new Exception("WebSocket select failed");
-        }
-        else
-        {
-            pollfd pfd;
-            pfd.fd = sock;
-            pfd.events = dir == WaitFor.read ? POLLIN : POLLOUT;
-            int pr = poll(&pfd, 1, -1);
-            if (pr < 0 && sock_intr(sock_last_error()))
-                return;
-            if (pr < 0)
-                throw new Exception("WebSocket poll failed");
-        }
-    }
-
+    /// Fill buf from pending bytes, then from the socket.
     void recv_exact(ubyte[] buf)
     {
         size_t off;
@@ -275,69 +226,75 @@ private:
 
         while (off < buf.length)
         {
-            version (Windows)
-                int n = recv(sock, cast(char*)(buf.ptr + off), cast(int)(buf.length - off), 0);
-            else
-                ptrdiff_t n = recv(sock, buf.ptr + off, buf.length - off, 0);
-
+            ptrdiff_t n = guarded(() => io.receive(buf[off .. $]));
             if (n > 0)
             {
                 off += cast(size_t)n;
                 continue;
             }
-            if (n == 0)
-                throw new Exception("WebSocket connection lost");
-
-            int e = sock_last_error();
-            if (sock_intr(e))
+            if (n == IO_WAIT && await(false))
                 continue;
-            if (sock_would_block(e))
-            {
-                wait_socket(WaitFor.read);
-                continue;
-            }
             throw new Exception("WebSocket connection lost");
         }
     }
 
+    /// Send all of data, waiting on the socket as needed. Call with sendLock held.
     void send_all(const(ubyte)[] data)
     {
-        version (linux)
-            enum int sendFlags = 0x4000; // MSG_NOSIGNAL (no SIGPIPE on Windows)
-        else
-            enum int sendFlags = 0;
-
         size_t off;
         while (off < data.length)
         {
-            version (Windows)
-                int n = send(sock, cast(const(char)*)(data.ptr + off), cast(int)(data.length - off), sendFlags);
-            else
-                ptrdiff_t n = send(sock, data.ptr + off, data.length - off, sendFlags);
-
+            ptrdiff_t n = guarded(() => io.transmit(data[off .. $]));
             if (n > 0)
             {
                 off += cast(size_t)n;
                 continue;
             }
-            if (n == 0)
-                throw new Exception("WebSocket send failed");
-
-            int e = sock_last_error();
-            if (sock_intr(e))
+            if (n == IO_WAIT && await(true))
                 continue;
-            if (sock_would_block(e))
-            {
-                wait_socket(WaitFor.write);
-                continue;
-            }
             throw new Exception("WebSocket send failed");
         }
+    }
+
+    /// Send what TLS still holds encrypted. Call with sendLock held.
+    void flush_all()
+    {
+        while (true)
+        {
+            ptrdiff_t n = guarded(() => io.flushQueued());
+            if (n == 0)
+                return;
+            if (n == IO_WAIT && await(true))
+                continue;
+            throw new Exception("WebSocket send failed");
+        }
+    }
+
+    /// Run op on the transport, under tlsLock when there is one.
+    ptrdiff_t guarded(scope ptrdiff_t delegate() op)
+    {
+        if (tlsLock is null)
+            return op();
+        tlsLock.lock();
+        scope(exit) tlsLock.unlock();
+        return op();
+    }
+
+    /// Block until the socket is readable, or writable when write is set, and
+    /// push out queued TLS output meanwhile. False on failure.
+    bool await(bool write)
+    {
+        short events = write ? POLLOUT : POLLIN;
+        if (guarded(() => io.wantsWrite() ? 1 : 0))
+            events |= POLLOUT;
+        if (waitSocket(io.sock, events) == false)
+            return false;
+        return guarded(() => io.flushQueued()) != IO_FAILED;
     }
 }
 
 /// Compute the Sec-WebSocket-Accept value from the client's key (RFC 6455 §4.2.2).
-package(ddhttpd) string ws_compute_accept(string key)
+package(ddhttpd) string ws_compute_accept(const(char)[] key)
 {
     import std.digest.sha : sha1Of;
     import std.base64 : Base64;
@@ -346,43 +303,20 @@ package(ddhttpd) string ws_compute_accept(string key)
     return Base64.encode(hash);
 }
 
-package(ddhttpd) struct WSUpgradeClosure
+/// Run handler on a thread of its own for the upgraded connection io, which
+/// the thread closes when done. extra holds bytes received past the upgrade request.
+package(ddhttpd) void ws_start(Transport io, ubyte[] extra,
+    void delegate(WebSocketConnection) handler, string[string] params)
 {
-    void delegate(WebSocketConnection) handler;
-    string[string] params;
-}
-
-extern(C) package(ddhttpd) void ws_upgrade_callback(
-    void *cls,
-    MHD_Connection *connection,
-    void *req_cls,
-    const(char) *extra_in,
-    size_t extra_in_size,
-    MHD_socket sock,
-    MHD_UpgradeResponseHandle *urh)
-{
-    // Called from the event loop thread, so it must not block: hand the socket
-    // to a thread of its own and return.
-    //
-    // Copy before returning - extra_in may point into MHD's stack frame.
-    ubyte[] extra = extra_in_size > 0
-        ? (cast(ubyte*)extra_in)[0 .. extra_in_size].dup
-        : null;
-
-    WSUpgradeClosure *cl = cast(WSUpgradeClosure*)cls;
-
+    // Called from the event loop thread, so it must not block
     Thread t = new Thread({
-        scope(exit)
-        {
-            MHD_upgrade_action(urh, MHD_UPGRADE_ACTION_CLOSE);
-            GC.removeRoot(cls);
-        }
+        scope(exit) io.close();
 
         try
         {
-            WebSocketConnection conn = WebSocketConnection(sock, urh, extra);
-            conn.params = cl.params;
-            cl.handler(conn);
+            WebSocketConnection conn = WebSocketConnection(io, extra);
+            conn.params = params;
+            handler(conn);
         }
         catch (Exception) {}
     });
@@ -391,10 +325,7 @@ extern(C) package(ddhttpd) void ws_upgrade_callback(
     try
         t.start();
     catch (Exception)
-    {
-        MHD_upgrade_action(urh, MHD_UPGRADE_ACTION_CLOSE);
-        GC.removeRoot(cls);
-    }
+        io.close();
 }
 
 unittest

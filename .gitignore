@@ -18,6 +18,8 @@ ddhttpd-test-*
 *.json
 *.dll
 
+.fuzz/
+
 # Claude
 .claude/
 CLAUDE.md

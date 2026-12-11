@@ -1,34 +1,32 @@
 module ddhttpd.server;
 
-import bindbc.libmicrohttpd;
-static if (!bindbc.libmicrohttpd.staticBinding)
-    import bindbc.loader;
-import core.atomic : atomicLoad, atomicStore;
-import core.memory : GC;
+import core.atomic : atomicStore;
 import core.thread.osthread : Thread;
 import std.conv : text;
-import std.encoding;
 import std.socket : Address, Socket;
-import std.stdio;
-import std.string : toStringz, fromStringz, indexOf;
-import ddhttpd.websocket : WebSocketConnection, WSUpgradeClosure, ws_upgrade_callback, ws_compute_accept;
+import ddhttpd.daemon;
+import ddhttpd.http : equalsIgnoreCase, formatDecimal, percentDecode, queryArgument;
+import ddhttpd.transport : Transport;
+import ddhttpd.websocket : WebSocketConnection, ws_compute_accept, ws_start;
+
+public import ddhttpd.daemon : StreamReader, STREAM_WAIT, STREAM_ABORT;
 
 /// Printable ddhttpd version
 enum DDHTTPD_VERSION = "0.0.1";
 
 /// Request ok.
-alias REQUEST_OK     = MHD_YES;
-/// Request not ok to MHD.
-alias REQUEST_REFUSE = MHD_NO;
+enum REQUEST_OK     = 1;
+/// Request not ok, the connection is dropped.
+enum REQUEST_REFUSE = 0;
 
 // Start flags
 
-/// Print MHD debug messages to a file (if set) or stderr.
-alias START_DEBUG      = MHD_USE_DEBUG;
+/// Print debug messages to stderr.
+enum START_DEBUG      = 1;
+/// Use IPv6 only.
+enum START_IPV6       = 2;
 /// Use IPv4 and IPv6.
-alias START_DUAL_STACK = MHD_USE_DUAL_STACK;
-/// Use IPv6 only
-alias START_IPV6       = MHD_USE_IPv6;
+enum START_DUAL_STACK = 4 | START_IPV6;
 
 // Common Content-Type values
 enum ContentType
@@ -37,18 +35,6 @@ enum ContentType
     text_plain  = "text/plain",
     application_json = "application/json",
     application_xml  = "application/xml",
-}
-
-class MHDException : Exception
-{
-    this(string funcname,
-        size_t line = __LINE__, string file = __FILE__)
-    {
-        import core.stdc.errno : errno;
-        import core.stdc.string : strerror;
-        import std.string : fromStringz;
-        super(text(funcname, ": ", fromStringz(strerror(errno))), file, line);
-    }
 }
 
 // NOTE: Having multiple classes only increases management on the client side
@@ -62,7 +48,6 @@ enum HTTPStatus
     methodNotAllowed = 405,
     payloadTooLarge = 413,
 }
-// NOTE: Uh, we can just use MHD_get_reason_phrase_for, but this is fine too.
 enum HTTPMsg
 {
     ok = "OK",
@@ -92,8 +77,7 @@ class HttpServerException : Exception
 struct HTTPReply
 {
     /// Create a reply that contains dynamically grown data and will be freed
-    /// by MHD, best in most cases.
-    /// MHD: Uses MHD_RESPMEM_MUST_FREE.
+    /// once sent, best in most cases.
     static HTTPReply create(size_t init = 4096)
     {
         import core.stdc.stdlib : malloc;
@@ -102,36 +86,34 @@ struct HTTPReply
         if (r.buffer == null)
             throw new Exception("malloc failed");
         r.capacity = init;
-        r.mode = MHD_RESPMEM_MUST_FREE;
+        r.mode = BodyMemory.mustFree;
         return r;
     }
 
     /// Create a new reply with persistent static immutable data.
-    /// MHD: Uses MHD_RESPMEM_PERSISTENT.
     static HTTPReply staticBuffer(inout(void)[] data)
     {
         HTTPReply r;
         r.buffer = cast(char*)data.ptr;
         r.length = data.length;
-        r.mode = MHD_RESPMEM_PERSISTENT;
+        r.mode = BodyMemory.persistent;
         return r;
     }
 
     /// Create a reply with small dynamic data, best for stack/temporary data.
-    /// MHD: Uses MHD_RESPMEM_MUST_COPY.
     static HTTPReply copyBuffer(const(void)[] data)
     {
         HTTPReply r;
         r.buffer = cast(char*)data.ptr;
         r.length = data.length;
-        r.mode = MHD_RESPMEM_MUST_COPY;
+        r.mode = BodyMemory.mustCopy;
         return r;
     }
 
     void reserve(size_t newcap)
     {
         import core.stdc.stdlib : realloc;
-        assert(mode == MHD_RESPMEM_MUST_FREE, "reserve only valid on dynamic replies");
+        assert(mode == BodyMemory.mustFree, "reserve only valid on dynamic replies");
         char *p = cast(char*)realloc(buffer, newcap);
         if (p == null)
             throw new Exception("realloc failed");
@@ -184,11 +166,7 @@ private:
     char *buffer;
     size_t capacity;
     size_t length;
-    // Modes:
-    // MHD_RESPMEM_PERSISTENT: No free, no copy
-    // MHD_RESPMEM_MUST_FREE : MHD will use free.3
-    // MHD_RESPMEM_MUST_COPY : Copies into internal buffer
-    int mode;
+    BodyMemory mode;
 }
 unittest
 {
@@ -275,56 +253,43 @@ struct HTTPRequest
     /// URL parameters
     string[string] params;
     
-    // Constructed by this module on a new connection
-    this(MHD_Connection *conn, string method_, string path_)
+    /// Constructed by this module for each request
+    package(ddhttpd) this(Connection conn, string method_, string path_)
     {
         connection = conn;
         method = method_;
         path = path_;
     }
     
-    void reply(int http_code, HTTPReply reply, inout(char) *contentType)
+    /// Send a response with reply as body. Throws if one was already sent.
+    void reply(int http_code, HTTPReply reply, const(char)[] contentType)
     {
-        MHD_Response *response = MHD_create_response_from_buffer(
-            reply.length, cast(void*)reply.buffer,
-            reply.mode);
-        if (response == null)
-            throw new MHDException("MHD_create_response_from_buffer");
+        connection.respond(http_code, reply.buffer[0 .. reply.length], reply.mode,
+            contentType, response_headers);
+    }
 
-        MHD_Result result = void;
-
-        result = MHD_add_response_header(response, "Content-Type", contentType);
-        if (result == MHD_NO)
-            throw new MHDException("MHD_add_response_header");
-
-        foreach (h; response_headers)
-        {
-            result = MHD_add_response_header(response, h.key, h.value);
-            if (result == MHD_NO)
-                throw new MHDException("MHD_add_response_header");
-        }
-
-        result = MHD_queue_response(connection, http_code, response);
-        if (result == MHD_NO)
-            throw new MHDException("MHD_queue_response");
-
-        MHD_destroy_response(response);
+    /// Send a response whose body comes from reader, length bytes long, or of
+    /// unknown length when negative (chunked, or until close on HTTP/1.0). Call
+    /// done once the stream is over, sent or not, to release what reader holds.
+    /// Throws if a response was already sent.
+    void replyStream(int http_code, StreamReader reader, const(char)[] contentType,
+        long length = -1, void delegate() done = null)
+    {
+        connection.respondStream(http_code, reader, length, contentType, response_headers, done);
     }
 
     /// Get a request header value by name. Returns null if not found.
     string header(string key)
     {
-        const(char)* value = MHD_lookup_connection_value(
-            connection,
-            MHD_HEADER_KIND,
-            toStringz(key)
-        );
-
-        return value ? cast(string)fromStringz(value) : null;
+        const(char)[] value = connection.head.header(key);
+        if (value is null)
+            return null;
+        return value.length ? value.idup : "";
     }
 
-    /// Add a response header to be sent with the reply.
-    ref typeof(this) addHeader(const(char)* key, const(char)* value) return
+    /// Add a response header to be sent with the reply. Both are referenced
+    /// until the reply is sent.
+    ref typeof(this) addHeader(const(char)[] key, const(char)[] value) return
     {
         response_headers ~= ResponseHeader(key, value);
         return this;
@@ -333,29 +298,8 @@ struct HTTPRequest
     /// Send a redirect response.
     void redirect(int http_code, string location)
     {
-        MHD_Response *response = MHD_create_response_from_buffer(
-            0, null, MHD_RESPMEM_PERSISTENT);
-        if (response == null)
-            throw new MHDException("MHD_create_response_from_buffer");
-
-        MHD_Result result = void;
-
-        result = MHD_add_response_header(response, "Location", toStringz(location));
-        if (result == MHD_NO)
-            throw new MHDException("MHD_add_response_header");
-
-        foreach (h; response_headers)
-        {
-            result = MHD_add_response_header(response, h.key, h.value);
-            if (result == MHD_NO)
-                throw new MHDException("MHD_add_response_header");
-        }
-
-        result = MHD_queue_response(connection, http_code, response);
-        if (result == MHD_NO)
-            throw new MHDException("MHD_queue_response");
-
-        MHD_destroy_response(response);
+        connection.respond(http_code, null, BodyMemory.persistent, null,
+            response_headers ~ ResponseHeader("Location", location));
     }
 
     /// Send a JSON response.
@@ -364,36 +308,19 @@ struct HTTPRequest
         reply(http_code, HTTPReply.copyBuffer(json_body), "application/json");
     }
 
-    /// GET parameter
+    /// GET parameter, "" when given without a value, null when absent.
     string param(string key)
     {
-        const(char)* value = MHD_lookup_connection_value(
-            connection, 
-            MHD_GET_ARGUMENT_KIND, 
-            toStringz(key)
-        );
-        
-        return value ? cast(string)fromStringz(value) : null;
+        return queryArgument(connection.head.query, key);
     }
     
 private:
-    MHD_Connection *connection;
+    Connection connection;
     ResponseHeader[] response_headers;
-}
-
-struct ResponseHeader
-{
-    const(char)* key;
-    const(char)* value;
 }
 
 class HTTPServer
 {
-    this()
-    {
-        libmicrohttpd_load();
-    }
-    
     typeof(this) onError(int delegate(ref HTTPRequest, Exception) handler)
     {
         if (!handler)
@@ -407,7 +334,55 @@ class HTTPServer
     /// Set the maximum allowed upload body size in bytes. 0 means unlimited.
     typeof(this) maxUploadSize(size_t limit)
     {
-        state.max_upload_size = limit;
+        state.config.maxUploadSize = limit;
+        return this;
+    }
+
+    /// Set the largest request head accepted, request line and headers
+    /// together. Requests past it get a 431. Must be called before start().
+    /// Default is 8 KiB.
+    typeof(this) maxHeaderSize(size_t size)
+    {
+        if (size < 64)
+            throw new Exception("Header size too small");
+        if (state.loops.length)
+            throw new Exception("Already started");
+        state.config.maxHeaderSize = size;
+        return this;
+    }
+
+    /// Set how long a connection may stay idle before it is dropped, in
+    /// seconds. 0 means never. Default is 30.
+    typeof(this) connectionTimeout(uint seconds)
+    {
+        import core.time : dur;
+        state.config.timeout = dur!"seconds"(seconds);
+        return this;
+    }
+
+    version (DDHTTPD_OpenSSL)
+    {
+        /// Serve HTTPS with the PEM certificate chain (leaf first) and private
+        /// key from these files. Must be called before start(). Throws if
+        /// OpenSSL cannot load them.
+        typeof(this) tls(string certChainFile, string keyFile)
+        {
+            import ddhttpd.transport : TlsContext;
+
+            if (state.loops.length)
+                throw new Exception("Already started");
+            state.config.tls = new TlsContext(certChainFile, keyFile);
+            return this;
+        }
+    }
+
+    /// Set how many connections may be open at once, over all threads. Further
+    /// clients wait in the listen backlog. Default is 1024.
+    typeof(this) maxConnections(uint count)
+    {
+        if (count == 0)
+            throw new Exception("Need at least one connection");
+        state.config.maxConnections = count;
         return this;
     }
 
@@ -440,11 +415,12 @@ class HTTPServer
         if (!handler)
             throw new Exception("Need handler function");
         
-        if (indexOf(path, ':') >= 0)
-        {
-            state.pattern_routes ~= PathPattern(method, path, handler);
-            return this;
-        }
+        foreach (char c; path)
+            if (c == ':')
+            {
+                state.pattern_routes ~= PathPattern(method, path, handler);
+                return this;
+            }
         
         state.exact_routes.update(path,
             {
@@ -536,39 +512,26 @@ class HTTPServer
     /// still be serving requests while the runtime shuts down.
     void stop()
     {
-        if (state.loops.length == 0)
-            return;
-
-        foreach (ref DaemonLoop dl; state.loops)
-            if (Thread.getThis() is dl.thread)
+        foreach (ref EventLoop el; state.loops)
+            if (el.thread && Thread.getThis() is el.thread)
                 throw new Exception("Cannot stop the server from a request handler");
 
         // The loops check this at most POLL_INTERVAL msecs from now
-        foreach (ref DaemonLoop dl; state.loops)
-        {
-            atomicStore(dl.running, false);
-        }
+        foreach (ref EventLoop el; state.loops)
+            atomicStore(el.running, false);
 
-        foreach (ref DaemonLoop dl; state.loops)
+        // Every thread is joined before rethrowing what a loop threw
+        Throwable failure;
+        foreach (ref EventLoop el; state.loops)
         {
-            if (dl.thread)
-            {
-                dl.thread.join(); // rethrows what the loop threw
-                dl.thread = null;
-            }
-        }
-
-        foreach (ref DaemonLoop dl; state.loops)
-        {
-            if (dl.daemon == null) // start() failed partway through
+            if (el.thread is null) // start() failed partway through
                 continue;
-            // Every daemon in a pool was handed the same listening socket, and
-            // MHD_stop_daemon closes it. Quiescing hands it back to us first,
-            // so it is only closed once, by us.
-            if (state.listener)
-                MHD_quiesce_daemon(dl.daemon);
-            MHD_stop_daemon(dl.daemon);
-            dl.daemon = null;
+            try
+                el.thread.join();
+            catch (Throwable t)
+                if (failure is null)
+                    failure = t;
+            el.thread = null;
         }
 
         state.loops = null;
@@ -577,14 +540,9 @@ class HTTPServer
             state.listener.close();
             state.listener = null;
         }
-        
-        // Nothing is going to call back into us any more, so let the collector
-        // have the instance again. See startDaemon for why it was pinned.
-        if (state.rooted)
-        {
-            state.rooted = false;
-            GC.removeRoot(cast(void*)this);
-        }
+
+        if (failure)
+            throw failure;
     }
     
     // Start daemon mode
@@ -625,135 +583,53 @@ class HTTPServer
 
 private:
 
+    /// Open the listening socket and start one event loop thread per pool slot.
     void startDaemon(Address address, ushort port, int flags)
     {
-        // MHD runs in "external" polling mode: without
-        // MHD_USE_INTERNAL_POLLING_THREAD it creates no threads of its own and
-        // every callback runs on the thread calling MHD_run, which is a thread
-        // we create and the D runtime therefore knows about.
-        //
-        // MHD_USE_POLL is an internal polling mode option only. epoll is
-        // usable from an external loop, since MHD hands out the epoll
-        // descriptor to wait on.
-        version (linux)
-            enum DEFAULT_FLAGS =
-                MHD_USE_TCP_FASTOPEN | // >=3.6
-                MHD_USE_EPOLL;
-        else
-            enum DEFAULT_FLAGS = 0;
-
         if (state.loops.length)
             throw new Exception("Already started");
-
-        flags |= DEFAULT_FLAGS;
-        // WS needs to allow upgrading for it to work, do it transparently
-        if (state.ws_routes.length)
-            flags |= MHD_ALLOW_UPGRADE;
 
         if (address)
         {
             import std.socket : AddressFamily;
 
-            // The listening socket is created using the family selected by the
-            // flags, so it must match the family of the address
             if (address.addressFamily == AddressFamily.INET6)
-                flags |= MHD_USE_IPv6;
-            else if (flags & MHD_USE_IPv6)
+                flags |= START_IPV6;
+            else if (flags & START_IPV6)
                 throw new Exception(text("IPv6 requested with non-IPv6 address '",
                     address.toAddrString(), "'"));
-
-            // MHD only reads the sockaddr while starting, but keep it around
-            // for the lifetime of the daemon anyway
-            state.listen_addr = address;
         }
 
-        // Every daemon in a pool has to accept from the same socket: one
-        // socket each would mean one port each when starting on port 0, and
-        // MHD only splits a listening socket across threads it owns itself.
-        if (state.pool_size > 1)
-            state.listener = createListener(address, port, flags);
-
+        state.listener = createListener(address, port, flags);
         // Undoes whatever got started before something failed
         scope(failure) stop();
 
-        state.loops = new DaemonLoop[](state.pool_size);
-        foreach (ref DaemonLoop dl; state.loops)
+        // Loops of a pool all accept from this one socket, so none may block in accept
+        state.listener.blocking = false;
+        state.bound_port = addressPort(state.listener.localAddress);
+
+        state.config.debugLog = (flags & START_DEBUG) != 0;
+        state.config.handler = &serve;
+
+        // Each loop thread keeps this instance reachable through its loop and
+        // config pointers, for as long as it runs
+        state.loops = new EventLoop[](state.pool_size);
+        foreach (ref EventLoop el; state.loops)
         {
-            if (state.listener)
-                dl.daemon = MHD_start_daemon(
-                    flags, port,
-                    null, null,
-                    &ddhttpd_handler, &state,
-                    MHD_OPTION_LISTEN_SOCKET, state.listener.handle,
-                    MHD_OPTION_STRICT_FOR_CLIENT, 0,
-                    MHD_OPTION_END);
-            else if (address)
-                // Port is taken from the address, MHD ignores its port argument
-                // when given MHD_OPTION_SOCK_ADDR
-                dl.daemon = MHD_start_daemon(
-                    flags, port,
-                    null, null,
-                    &ddhttpd_handler, &state,
-                    MHD_OPTION_SOCK_ADDR, address.name,
-                    MHD_OPTION_LISTENING_ADDRESS_REUSE, 1,
-                    MHD_OPTION_STRICT_FOR_CLIENT, 0,
-                    MHD_OPTION_END);
-            else
-                dl.daemon = MHD_start_daemon(
-                    flags, port,
-                    null, null,
-                    &ddhttpd_handler, &state,
-                    MHD_OPTION_LISTENING_ADDRESS_REUSE, 1,
-                    MHD_OPTION_STRICT_FOR_CLIENT, 0,
-                    MHD_OPTION_END);
+            el.config = &state.config;
+            el.listener = state.listener.handle;
+            atomicStore(el.running, true);
 
-            if (dl.daemon == null)
-                throw new MHDException("MHD_start_daemon");
-
-            version (linux)
-            {
-                // Fail here rather than inside the loop thread
-                const(MHD_DaemonInfo) *info =
-                    MHD_get_daemon_info(dl.daemon, MHD_DAEMON_INFO_EPOLL_FD);
-                if (info == null)
-                    throw new MHDException("MHD_get_daemon_info");
-                dl.epoll_fd = info.epoll_fd;
-            }
+            // The loop delegate points into the array, which is never resized
+            Thread t = new Thread(&el.loop);
+            // A program that never calls stop() should still be able to exit
+            t.isDaemon = true;
+            t.start();
+            el.thread = t;
         }
-
-        state.bound_port = state.listener
-            ? addressPort(state.listener.localAddress)
-            : daemonPort(state.loops[0].daemon);
-
-        foreach (ref DaemonLoop dl; state.loops)
-        {
-            atomicStore(dl.running, true);
-
-            // The loop delegate points into the array, which is never resized,
-            // and keeps this instance alive for as long as the thread runs
-            dl.thread = new Thread(&dl.loop);
-            // A program that never calls stop() should still be able to exit,
-            // like it could when MHD owned the threads
-            dl.thread.isDaemon = true;
-            dl.thread.start();
-        }
-
-        // Every daemon was handed `&state` as the closure it passes back to
-        // ddhttpd_handler, and MHD holds that pointer in malloc'd memory the
-        // collector never looks at. Nothing else has to keep the server
-        // reachable: the usual shape is `new HTTPServer().get(...).start(...)`
-        // followed by parking the main thread, which leaves no live reference
-        // for the stack scan to find. The instance is then collected and its
-        // block recycled, so the next request reads routes out of whatever
-        // moved in. Pin it here, and let stop() release it.
-        //
-        // Rooting last is deliberate: until this point `this` is live in the
-        // caller, and the scope(failure) above must not have to undo a root.
-        GC.addRoot(cast(void*)this);
-        state.rooted = true;
     }
 
-    /// Create the socket a pool of daemons accepts from.
+    /// Create the socket every event loop accepts from.
     static Socket createListener(Address address, ushort port, int flags)
     {
         import std.socket : AddressFamily, Internet6Address, InternetAddress,
@@ -768,7 +644,7 @@ private:
             import core.sys.posix.sys.socket : SOMAXCONN;
 
         AddressFamily family = address ? address.addressFamily :
-            (flags & MHD_USE_IPv6 ? AddressFamily.INET6 : AddressFamily.INET);
+            (flags & START_IPV6 ? AddressFamily.INET6 : AddressFamily.INET);
 
         Socket sock = new Socket(family, SocketType.STREAM, ProtocolType.TCP);
         scope(failure) sock.close();
@@ -777,16 +653,17 @@ private:
 
         if (family == AddressFamily.INET6)
             sock.setOption(SocketOptionLevel.IPV6, SocketOption.IPV6_V6ONLY,
-                (flags & MHD_USE_DUAL_STACK) == MHD_USE_DUAL_STACK ? 0 : 1);
+                (flags & START_DUAL_STACK) == START_DUAL_STACK ? 0 : 1);
 
-        // MHD sets this on sockets it creates, do the same for ours
         version (linux)
-            if (flags & MHD_USE_TCP_FASTOPEN)
-            {
-                import core.sys.linux.netinet.tcp : TCP_FASTOPEN;
+        {
+            import core.sys.linux.netinet.tcp : TCP_FASTOPEN;
+            // Optional, kernels can have it turned off
+            try
                 sock.setOption(SocketOptionLevel.TCP,
                     cast(SocketOption)TCP_FASTOPEN, FASTOPEN_QUEUE);
-            }
+            catch (Exception) {}
+        }
 
         if (address)
             sock.bind(address);
@@ -797,6 +674,86 @@ private:
 
         sock.listen(SOMAXCONN);
         return sock;
+    }
+
+    /// Route the request held by conn. Returns REQUEST_REFUSE to drop the connection.
+    int serve(Connection conn)
+    {
+        string path = percentDecode(conn.head.path, false);
+        foreach (char c; path)
+            if (c == 0)
+            {
+                // Would cut the path short for anything treating it as a C string
+                conn.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
+                return REQUEST_OK;
+            }
+
+        HTTPRequest req = HTTPRequest(conn, methodString(conn.head.method), path);
+        req.payload = conn.payload;
+
+        try
+        {
+            if (state.exact_routes)
+                if (Route[string] *routes = req.path in state.exact_routes)
+                    if (Route *route = req.method in *routes)
+                        return route.handler(req);
+
+            foreach (ref PathPattern route; state.pattern_routes)
+            {
+                if (req.method == route.method && route.match(req.path, req.params))
+                    return route.handler(req);
+            }
+            
+            if (state.ws_routes.length && req.method == "GET")
+            {
+                const(char)[] upgrade = conn.head.header("Upgrade");
+                if (upgrade && equalsIgnoreCase(upgrade, "websocket"))
+                {
+                    foreach (ref WSRoute wsroute; state.ws_routes)
+                    {
+                        if (wsroute.pattern.match(req.path, req.params))
+                            return ws_handle_upgrade(req, wsroute.handler);
+                    }
+                }
+            }
+
+            throw new HttpServerException(HTTPStatus.notFound, HTTPMsg.notFound, req);
+        }
+        catch (Exception ex)
+        {
+            // Thrown after replying, the reply stands
+            if (conn.responded)
+                return REQUEST_OK;
+
+            try
+            {
+                if (state.on_error_exception)
+                    return state.on_error_exception(req, ex);
+
+                // The handler's headers may be what failed
+                req.response_headers = null;
+
+                if (HttpServerException hex = cast(HttpServerException)ex)
+                {
+                    char[20] num = void;
+                    const(char)[] page = "<!DOCTYPE html><html><body>" ~
+                        formatDecimal(hex.code, num) ~ " - " ~ hex.msg ~ "</body></html>";
+                    req.reply(hex.code, HTTPReply.copyBuffer(page), `text/html`);
+                }
+                else
+                {
+                    req.reply(
+                        500,
+                        HTTPReply.staticBuffer(
+                            `<!DOCTYPE html><html><body>Internal server error</body></html>`),
+                        `text/html`
+                    );
+                }
+                return REQUEST_OK;
+            }
+            catch (Exception)
+                return REQUEST_REFUSE;
+        }
     }
 
     ServerState state;
@@ -858,97 +815,18 @@ struct ServerState
     Route[string][string] exact_routes;
     PathPattern[] pattern_routes;
     WSRoute[] ws_routes;
-    /// Address the listening socket is bound to, null when binding to any address
-    Address listen_addr;
     int delegate(ref HTTPRequest, Exception) on_error_exception;
-    size_t max_upload_size;
-    /// One daemon and one thread per pool slot, empty until start()
-    DaemonLoop[] loops;
-    /// Listening socket shared by a pool, null when MHD owns the socket
+    /// Limits and dispatch shared with the event loops
+    LoopConfig config;
+    /// One per pool slot, empty until start()
+    EventLoop[] loops;
+    /// Listening socket all loops accept from, null until start()
     Socket listener;
     ushort bound_port;
     uint pool_size = 1;
-    /// True while the owning HTTPServer is pinned as a GC root, so stop() only
-    /// unpins a start() that got far enough to pin in the first place
-    bool rooted;
 }
 
-/// One MHD daemon and the thread driving it. Handlers run on that thread,
-/// which the D runtime knows about, unlike a thread MHD would have made.
-struct DaemonLoop
-{
-    MHD_Daemon *daemon;
-    Thread thread;
-    /// Cleared by stop() to bring the loop down
-    shared bool running;
-    version (linux) int epoll_fd = -1;
-
-    /// Longest a wait may last, so that stop() is noticed reasonably quickly
-    enum int POLL_INTERVAL = 100;
-
-    /// How long to wait for network activity, in msecs. MHD needs to run again
-    /// once its timeout expires, or connections hang and never time out.
-    int wait_time()
-    {
-        MHD_UNSIGNED_LONG_LONG timeout = void;
-        if (MHD_get_timeout(daemon, &timeout) == MHD_NO)
-            return POLL_INTERVAL;
-        return timeout < POLL_INTERVAL ? cast(int)timeout : POLL_INTERVAL;
-    }
-
-    /// Wait for activity, then let MHD process it, until stop() says otherwise.
-    void loop()
-    {
-        version (linux)
-        {
-            import core.sys.posix.poll : pollfd, poll, POLLIN;
-
-            // MHD registers every socket it owns, including the listening one,
-            // with this epoll descriptor
-            pollfd pfd;
-            pfd.fd     = epoll_fd;
-            pfd.events = POLLIN;
-
-            while (atomicLoad(running))
-            {
-                poll(&pfd, 1, wait_time());
-                MHD_run(daemon);
-            }
-        }
-        else
-        {
-            version (Windows)
-                import core.sys.windows.winsock2 : fd_set, FD_ZERO, select, timeval;
-            else
-                import core.sys.posix.sys.select : fd_set, FD_ZERO, select, timeval;
-
-            while (atomicLoad(running))
-            {
-                fd_set rs = void, ws = void, es = void;
-                FD_ZERO(&rs);
-                FD_ZERO(&ws);
-                FD_ZERO(&es);
-
-                // NOTE: select cannot watch descriptors past FD_SETSIZE, which
-                //       caps how many connections MHD can serve here. Linux
-                //       uses epoll and has no such limit.
-                MHD_socket maxfd;
-                if (MHD_get_fdset(daemon, &rs, &ws, &es, &maxfd) == MHD_NO)
-                    throw new MHDException("MHD_get_fdset");
-
-                int msecs = wait_time();
-                timeval tv;
-                tv.tv_sec  = cast(typeof(tv.tv_sec))(msecs / 1000);
-                tv.tv_usec = cast(typeof(tv.tv_usec))((msecs % 1000) * 1000);
-
-                select(cast(int)(maxfd + 1), &rs, &ws, &es, &tv);
-                MHD_run_from_select(daemon, &rs, &ws, &es);
-            }
-        }
-    }
-}
-
-/// TCP Fast Open queue length, MHD's own default.
+/// TCP Fast Open queue length, MHD's default.
 enum FASTOPEN_QUEUE = 10;
 
 /// Port an address is bound to.
@@ -958,220 +836,41 @@ ushort addressPort(Address address)
     return to!ushort(address.toPortString());
 }
 
-/// Port a daemon's listening socket is bound to.
-ushort daemonPort(MHD_Daemon *daemon)
+/// method as a string, without allocating for the common ones.
+string methodString(const(char)[] method)
 {
-    const(MHD_DaemonInfo) *info = MHD_get_daemon_info(daemon, MHD_DAEMON_INFO_BIND_PORT);
-    if (info == null)
-        throw new MHDException("MHD_get_daemon_info");
-    return info.port;
-}
-
-/// Per-request state for accumulating upload data across MHD callbacks.
-struct ConnectionData
-{
-    ubyte[] payload;
-    bool upload_too_large;
-}
-
-static if (bindbc.libmicrohttpd.staticBinding)
-{
-    void libmicrohttpd_load() {} // compiler is free to optimize this out
-}
-else
-{
-    void libmicrohttpd_load()
+    switch (method)
     {
-        __gshared LibMicroHTTPDSupport support;
-
-        // Already loaded
-        if (support > LibMicroHTTPDSupport.badLibrary)
-            return;
-
-        support = loadLibMicroHTTPD();
-        switch (support) with (LibMicroHTTPDSupport)
-        {
-            // No library found
-            case LibMicroHTTPDSupport.noLibrary:
-                foreach (const(ErrorInfo) err; errors)
-                {
-                    throw new Exception(cast(string)fromStringz(err.error));
-                }
-                break;
-            // Version loaded is missing symbols
-            case LibMicroHTTPDSupport.badLibrary:
-                foreach (const(ErrorInfo) err; errors)
-                {
-                    // err.message should contain symbol
-                    throw new Exception(cast(string)fromStringz(err.error));
-                }
-                break;
-            default:
-        }
+    case "GET":     return "GET";
+    case "HEAD":    return "HEAD";
+    case "POST":    return "POST";
+    case "PUT":     return "PUT";
+    case "DELETE":  return "DELETE";
+    case "PATCH":   return "PATCH";
+    case "OPTIONS": return "OPTIONS";
+    default:        return method.idup;
     }
 }
 
-extern (C)
-MHD_Result ddhttpd_handler(void *cls,
-    MHD_Connection *connection,
-    const(char) *url,
-    const(char) *method,
-    const(char) *version_,
-    const(char) *upload_data,
-    size_t *upload_data_size,
-    void **ptr)
+/// Answer a WebSocket upgrade request, handing the connection to handler once switched.
+int ws_handle_upgrade(ref HTTPRequest req, void delegate(WebSocketConnection) handler)
 {
-    // First call for this request: Initialize connection state.
-    // MHD calls the handler multiple times per request: once to signal
-    // a new request, then for each chunk of upload data, then a final
-    // call with upload_data_size == 0 when all data has been received.
-    if (*ptr is null)
+    const(char)[] key = req.connection.head.header("Sec-WebSocket-Key");
+    if (key.length == 0)
     {
-        ConnectionData *cd = new ConnectionData();
-        GC.addRoot(cast(void*)cd);
-        *ptr = cast(void*)cd;
-        return MHD_YES;
+        req.connection.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
+        return REQUEST_OK;
     }
 
-    ConnectionData *cd = cast(ConnectionData*)*ptr;
-    ServerState *state = cast(ServerState*)cls;
-    assert(state, "server state is NULL");
-
-    // Accumulate upload data (POST/PUT body chunks)
-    if (*upload_data_size > 0)
-    {
-        if (!cd.upload_too_large)
-        {
-            if (state.max_upload_size > 0 &&
-                cd.payload.length + *upload_data_size > state.max_upload_size)
-            {
-                // Mark as too large — stop buffering but keep consuming
-                // so MHD can finish receiving. Response is sent on final call.
-                cd.upload_too_large = true;
-                cd.payload = null;
-            }
-            else
-            {
-                cd.payload ~= (cast(ubyte*)upload_data)[0..*upload_data_size];
-            }
-        }
-        *upload_data_size = 0;
-        return MHD_YES;
-    }
-
-    // Final call — all upload data received, dispatch to route handler.
-    scope(exit)
-    {
-        GC.removeRoot(cast(void*)cd);
-        *ptr = null;
-    }
-
-    // Upload exceeded the configured limit — reject without dispatching.
-    if (cd.upload_too_large)
-    {
-        // TODO: Could be interesting to hook a custom 413 handler eventually, if needed
-        MHD_Response *response = MHD_create_response_from_buffer(
-            0, null, MHD_RESPMEM_PERSISTENT);
-        MHD_queue_response(connection, HTTPStatus.payloadTooLarge, response);
-        MHD_destroy_response(response);
-        return MHD_YES;
-    }
-
-    HTTPRequest req = HTTPRequest(
-        connection,
-        fromStringz(method).idup,
-        fromStringz(url).idup
-    );
-    req.payload = cd.payload;
-
-    try
-    {
-        if (state.exact_routes)
-            if (Route[string] *routes = req.path in state.exact_routes)
-                if (Route *route = req.method in *routes)
-                    return route.handler(req);
-
-        foreach (route; state.pattern_routes)
-        {
-            if (req.method == route.method && route.match(req.path, req.params))
-                return route.handler(req);
-        }
-        
-        if (state.ws_routes.length && req.method == "GET")
-        {
-            import std.uni : toLower;
-            string upgrade_hdr = req.header("Upgrade");
-            if (upgrade_hdr && toLower(upgrade_hdr) == "websocket")
-            {
-                foreach (ref wsroute; state.ws_routes)
-                {
-                    if (wsroute.pattern.match(req.path, req.params))
-                        return ws_handle_upgrade(connection, req, wsroute.handler);
-                }
-            }
-        }
-
-        throw new HttpServerException(HTTPStatus.notFound, HTTPMsg.notFound, req);
-    }
-    catch (Exception ex)
-    {
-        if (state.on_error_exception)
-        {
-            return state.on_error_exception(req, ex);
-        }
-        else if (HttpServerException hex = cast(HttpServerException)ex)
-        {
-            import std.format : sformat;
-            char[256] buf = void;
-            char[] res = sformat(buf,
-                `<!DOCTYPE html><html><body>%s - %s</body></html>`,
-                hex.code, hex.msg);
-            req.reply(hex.code, HTTPReply.copyBuffer(res), `text/html`);
-        }
-        else
-        {
-            req.reply(
-                500,
-                HTTPReply.staticBuffer(
-                    `<!DOCTYPE html><html><body>Internal server error</body></html>`),
-                `text/html`
-            );
-        }
-        return MHD_YES;
-    }
-}
-
-MHD_Result ws_handle_upgrade(MHD_Connection *connection, ref HTTPRequest req,
-    void delegate(WebSocketConnection) handler)
-{
-    string key = req.header("Sec-WebSocket-Key");
-    if (!key)
-    {
-        MHD_Response *resp = MHD_create_response_from_buffer(0, null, MHD_RESPMEM_PERSISTENT);
-        MHD_queue_response(connection, HTTPStatus.badRequest, resp);
-        MHD_destroy_response(resp);
-        return MHD_YES;
-    }
-
-    string accept = ws_compute_accept(key);
-
-    WSUpgradeClosure *cl = new WSUpgradeClosure(handler, req.params);
-    GC.addRoot(cast(void*)cl);
-
-    MHD_Response *resp = MHD_create_response_for_upgrade(&ws_upgrade_callback, cast(void*)cl);
-    if (!resp)
-    {
-        GC.removeRoot(cast(void*)cl);
-        return MHD_NO;
-    }
-
-    MHD_add_response_header(resp, MHD_HTTP_HEADER_UPGRADE, "websocket");
-    MHD_add_response_header(resp, MHD_HTTP_HEADER_CONNECTION, "Upgrade");
-    MHD_add_response_header(resp, MHD_HTTP_HEADER_SEC_WEBSOCKET_ACCEPT, toStringz(accept));
-
-    MHD_Result result = MHD_queue_response(connection, MHD_HTTP_SWITCHING_PROTOCOLS, resp);
-    MHD_destroy_response(resp);
-    return result;
+    string[string] params = req.params;
+    ResponseHeader[3] headers = [
+        ResponseHeader("Upgrade", "websocket"),
+        ResponseHeader("Connection", "Upgrade"),
+        ResponseHeader("Sec-WebSocket-Accept", ws_compute_accept(key)),
+    ];
+    req.connection.upgrade(headers[],
+        (Transport io, ubyte[] extra) { ws_start(io, extra, handler, params); });
+    return REQUEST_OK;
 }
 
 struct PathPattern

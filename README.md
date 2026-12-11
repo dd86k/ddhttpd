@@ -1,35 +1,80 @@
 # ddhttpd
 
-ddhttpd is a minimalistic lightweight HTTP daemon library using libmicrohttpd.
+ddhttpd is a minimalistic, embeddable HTTP/1.1 daemon library written in D,
+with no dependencies beyond the D runtime and Phobos.
 
 Why?
 - vibe-http is too heavy (compile-time)
 - vibe-http does not work with gdc
-- I like mhd's daemon function, lets me do other things
+- Runs in the background on its own threads, lets me do other things
 
-## Dependencies
+Features:
+- Keep-alive, pipelining, chunked request bodies, `Expect: 100-continue`
+- Streamed responses (chunked, or with a known length), server-sent events
+- HTTPS and WSS through OpenSSL 3 (optional, the default build has no dependencies)
+- Exact and pattern routes (`/user/:id`)
+- WebSockets
+- Optional thread pool sharing one listening socket
+- Limits: upload size, header size, idle timeout, connection count
 
-You'll need microhttpd dynamic library packages, like `libmicrohttpd12` or `libmicrohttpd12t64` (Ubuntu package).
+## Example
 
-For the static library, you will need `libmicrohttpd-dev` (Ubuntu package).
+```d
+import ddhttpd;
 
-## Static binding
+HTTPServer server = new HTTPServer()
+    .get("/", (ref HTTPRequest req)
+    {
+        req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+        return REQUEST_OK;
+    });
+server.start(8080);
+```
 
-By default, ddhttpd loads libmicrohttpd dynamically at runtime. To link against
-libmicrohttpd statically (at compile time) instead, use the `static-binding`
-configuration:
+Streaming: the reader fills a buffer each time the socket can take more, and
+returns the byte count, 0 at the end, `STREAM_WAIT` when nothing is ready yet,
+or `STREAM_ABORT`. It runs on the server thread, so it must not block.
+
+```d
+server.get("/count", (ref HTTPRequest req)
+{
+    int n;
+    req.replyStream(200, (ubyte[] buf)
+    {
+        if (n == 10)
+            return 0;
+        return cast(ptrdiff_t)sformat(cast(char[])buf, "%d\n", n++).length;
+    }, "text/plain");
+    return REQUEST_OK;
+});
+```
+
+## HTTPS
+
+Pick the `openssl` configuration, which links OpenSSL 3 (libssl, libcrypto):
+
+```sdl
+dependency "ddhttpd" version="*"
+subConfiguration "ddhttpd" "openssl"
+```
+
+```d
+server.tls("fullchain.pem", "privkey.pem").start(443);
+```
+
+TLS 1.2 is the minimum and renegotiation is off. WebSocket routes work over
+TLS as well.
+
+## Tests
 
 ```bash
-dub build -c static-binding
+dub test                          # unit tests, including the HTTP parser
+dub run ddhttpd:test-integration  # end to end through libcurl
+dub run ddhttpd:test-protocol     # raw socket protocol and edge cases
+dub run ddhttpd:test-tls          # HTTPS and WSS, needs OpenSSL
+tests/fuzz.sh zzuf [parse|serve]  # mutation fuzzing with zzuf
+tests/fuzz.sh libfuzzer [seconds] # coverage guided parser fuzzing, ldc2
 ```
-
-Or in a consuming project's `dub.sdl`:
-```
-subConfiguration "ddhttpd" "static-binding"
-```
-
-This sets `BindBC_Static` and links against `-lmicrohttpd`, so you will need the
-development package installed (e.g. `libmicrohttpd-dev` on Ubuntu).
 
 ## License
 

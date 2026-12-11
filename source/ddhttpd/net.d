@@ -1,0 +1,183 @@
+/// Portable wrappers over the few socket calls the server makes.
+module ddhttpd.net;
+
+package(ddhttpd):
+
+version (Windows)
+{
+    import core.sys.windows.winsock2 : SOCKET, INVALID_SOCKET, WSAGetLastError,
+        WSAEWOULDBLOCK, WSAEINTR, ioctlsocket, FIONBIO, closesocket, SD_SEND,
+        IPPROTO_TCP, TCP_NODELAY;
+    static import core.sys.windows.winsock2;
+    alias ws2 = core.sys.windows.winsock2;
+
+    alias socket_t = SOCKET;
+    enum socket_t BAD_SOCKET = INVALID_SOCKET;
+
+    /// WSAPoll entry, laid out like POSIX pollfd.
+    struct pollfd
+    {
+        SOCKET fd;
+        short events;
+        short revents;
+    }
+
+    // WSAPoll refuses POLLPRI and the band flags, so read and write map to
+    // their "normal data" variants
+    enum short POLLIN   = 0x0100; /// POLLRDNORM
+    enum short POLLOUT  = 0x0010; /// POLLWRNORM
+    enum short POLLERR  = 0x0001;
+    enum short POLLHUP  = 0x0002;
+    enum short POLLNVAL = 0x0004;
+
+    // NOTE: druntime's winsock2 lacks WSAPoll (Vista+), ws2_32 is already
+    //       linked by std.socket.
+    extern (Windows) nothrow @nogc int WSAPoll(pollfd *fds, uint count, int timeout);
+}
+else
+{
+    import core.stdc.errno : errno, EAGAIN, EWOULDBLOCK, EINTR;
+    import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
+    import core.sys.posix.netinet.in_ : IPPROTO_TCP;
+    import core.sys.posix.netinet.tcp : TCP_NODELAY;
+    public import core.sys.posix.poll : pollfd, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL;
+    static import core.sys.posix.poll;
+    static import core.sys.posix.sys.socket;
+    static import core.sys.posix.unistd;
+    alias ws2 = core.sys.posix.sys.socket;
+
+    alias socket_t = int;
+    enum socket_t BAD_SOCKET = -1;
+}
+
+// SIGPIPE on a closed peer is avoided per call where the platform has a flag
+// for it, otherwise per socket (Darwin)
+static if (__traits(compiles, core.sys.posix.sys.socket.MSG_NOSIGNAL))
+    enum int SEND_FLAGS = core.sys.posix.sys.socket.MSG_NOSIGNAL;
+else
+    enum int SEND_FLAGS = 0;
+
+/// Wait up to timeout msecs (-1 for ever) for events on fds. Returns the ready count, or -1.
+int pollSockets(pollfd[] fds, int timeout)
+{
+    version (Windows)
+        return WSAPoll(fds.ptr, cast(uint)fds.length, timeout);
+    else
+        return core.sys.posix.poll.poll(fds.ptr, cast(core.sys.posix.poll.nfds_t)fds.length, timeout);
+}
+
+/// Error code of the last failed socket call.
+int lastError()
+{
+    version (Windows)
+        return WSAGetLastError();
+    else
+        return errno;
+}
+
+/// Whether error e means the call would have blocked.
+bool wouldBlock(int e)
+{
+    version (Windows)
+        return e == WSAEWOULDBLOCK;
+    else
+        return e == EAGAIN || e == EWOULDBLOCK;
+}
+
+/// Whether error e means the call was interrupted by a signal.
+bool interrupted(int e)
+{
+    version (Windows)
+        return e == WSAEINTR;
+    else
+        return e == EINTR;
+}
+
+/// Send what fits of data. Returns the bytes sent, or -1.
+ptrdiff_t sendSome(socket_t s, const(void)[] data)
+{
+    version (Windows)
+    {
+        int len = data.length > int.max ? int.max : cast(int)data.length;
+        return ws2.send(s, data.ptr, len, 0);
+    }
+    else
+        return ws2.send(s, data.ptr, data.length, SEND_FLAGS);
+}
+
+/// Receive into buf. Returns the bytes read, 0 at end of stream, or -1.
+ptrdiff_t recvSome(socket_t s, void[] buf)
+{
+    version (Windows)
+    {
+        int len = buf.length > int.max ? int.max : cast(int)buf.length;
+        return ws2.recv(s, buf.ptr, len, 0);
+    }
+    else
+        return ws2.recv(s, buf.ptr, buf.length, 0);
+}
+
+/// Accept a pending connection from listener. Returns the socket, or BAD_SOCKET.
+socket_t acceptSocket(socket_t listener)
+{
+    return ws2.accept(listener, null, null);
+}
+
+/// Close s.
+void closeSocket(socket_t s)
+{
+    version (Windows)
+        closesocket(s);
+    else
+        core.sys.posix.unistd.close(s);
+}
+
+/// Stop sending on s, leaving it open for reading.
+void shutdownWrite(socket_t s)
+{
+    version (Windows)
+        ws2.shutdown(s, SD_SEND);
+    else
+        ws2.shutdown(s, ws2.SHUT_WR);
+}
+
+/// Prepare a freshly accepted socket: non-blocking, no Nagle delay. False on failure.
+bool setupClientSocket(socket_t s)
+{
+    version (Windows)
+    {
+        uint on = 1;
+        if (ioctlsocket(s, FIONBIO, &on) != 0)
+            return false;
+    }
+    else
+    {
+        int fl = fcntl(s, F_GETFL);
+        if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0)
+            return false;
+    }
+
+    int one = 1;
+    // Responses go out in at most two writes, so Nagle would only add latency
+    ws2.setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, one.sizeof);
+
+    version (Darwin)
+        ws2.setsockopt(s, ws2.SOL_SOCKET, ws2.SO_NOSIGPIPE, &one, one.sizeof);
+    return true;
+}
+
+/// Block until s reports one of the poll events. False on failure.
+bool waitSocket(socket_t s, short events)
+{
+    pollfd pfd;
+    pfd.fd = s;
+    pfd.events = events;
+    while (true)
+    {
+        int r = pollSockets((&pfd)[0 .. 1], -1);
+        if (r >= 0)
+            return true;
+        if (interrupted(lastError()) == false)
+            return false;
+    }
+}

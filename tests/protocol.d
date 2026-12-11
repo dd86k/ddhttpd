@@ -1,0 +1,752 @@
+/// Protocol conformance tests over raw sockets, for what curl will not send.
+module tests.protocol;
+
+import core.thread : Thread;
+import core.time : Duration, dur, MonoTime;
+import std.conv : text, to;
+import std.socket;
+import std.stdio;
+import std.string : indexOf, toLower;
+import ddhttpd;
+
+int failures;
+ushort port;
+
+/// Record a failure unless cond holds.
+void check(bool cond, lazy string msg, string file = __FILE__, size_t line = __LINE__)
+{
+    if (cond == false)
+    {
+        writefln("  FAIL [%s:%s]: %s", file, line, msg);
+        failures++;
+    }
+}
+
+/// Parsed response.
+struct Response
+{
+    int status;
+    string[string] headers; /// Lowercased names
+    string body_;
+    bool eof; /// Connection closed before a full response arrived
+}
+
+/// Raw client connection with a read buffer.
+struct Client
+{
+    Socket sock;
+    ubyte[] buf;
+
+    /// Connect to the test server on p.
+    static Client open(ushort p = port)
+    {
+        Client c;
+        c.sock = new TcpSocket(new InternetAddress("127.0.0.1", p));
+        c.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(3));
+        return c;
+    }
+
+    /// Send all of data.
+    void send(const(char)[] data)
+    {
+        while (data.length)
+        {
+            ptrdiff_t n = sock.send(data);
+            if (n <= 0)
+                return;
+            data = data[n .. $];
+        }
+    }
+
+    /// Read more input. False on end of stream or timeout.
+    bool fill()
+    {
+        import core.stdc.errno : errno, EINTR;
+
+        ubyte[4096] tmp;
+        ptrdiff_t n;
+        // A receive with SO_RCVTIMEO set is not restarted after a signal, and
+        // the server's collections signal every thread of this process
+        do
+            n = sock.receive(tmp[]);
+        while (n < 0 && errno == EINTR);
+        if (n <= 0)
+            return false;
+        buf ~= tmp[0 .. n];
+        return true;
+    }
+
+    /// Read one response. HEAD responses carry no body.
+    Response read(bool head = false)
+    {
+        Response r;
+        ptrdiff_t end;
+        while ((end = indexOf(cast(char[])buf, "\r\n\r\n")) < 0)
+            if (fill() == false)
+            {
+                r.eof = true;
+                return r;
+            }
+
+        string[] lines = splitLines((cast(char[])buf[0 .. end]).idup);
+        buf = buf[end + 4 .. $];
+        r.status = to!int(lines[0][9 .. 12]);
+        foreach (string l; lines[1 .. $])
+        {
+            ptrdiff_t colon = indexOf(l, ':');
+            r.headers[toLower(l[0 .. colon])] = l[colon + 1 .. $].stripLeft;
+        }
+
+        if (head || r.status < 200 || r.status == 204 || r.status == 304)
+            return r;
+        if (r.headers.get("transfer-encoding", "") == "chunked")
+        {
+            readChunked(r);
+            return r;
+        }
+        if ("content-length" !in r.headers)
+        {
+            // Body runs until the server closes
+            while (fill()) {}
+            r.body_ = (cast(char[])buf).idup;
+            buf = null;
+            return r;
+        }
+        size_t len = to!size_t(r.headers["content-length"]);
+        while (buf.length < len)
+            if (fill() == false)
+            {
+                r.eof = true;
+                return r;
+            }
+        r.body_ = (cast(char[])buf[0 .. len]).idup;
+        buf = buf[len .. $];
+        return r;
+    }
+
+    /// Decode a chunked body into r, setting r.eof if it ends early.
+    void readChunked(ref Response r)
+    {
+        import std.conv : parse;
+
+        while (true)
+        {
+            ptrdiff_t eol;
+            while ((eol = indexOf(cast(char[])buf, "\r\n")) < 0)
+                if (fill() == false)
+                {
+                    r.eof = true;
+                    return;
+                }
+            char[] line = cast(char[])buf[0 .. eol];
+            size_t size = parse!size_t(line, 16);
+            buf = buf[eol + 2 .. $];
+            if (size == 0)
+            {
+                // No trailers expected, just the final CRLF
+                while (buf.length < 2)
+                    if (fill() == false)
+                    {
+                        r.eof = true;
+                        return;
+                    }
+                buf = buf[2 .. $];
+                return;
+            }
+            while (buf.length < size + 2)
+                if (fill() == false)
+                {
+                    r.eof = true;
+                    return;
+                }
+            r.body_ ~= cast(char[])buf[0 .. size];
+            buf = buf[size + 2 .. $];
+        }
+    }
+
+    /// Whether the server closed the connection, waiting up to the receive timeout.
+    bool closed()
+    {
+        while (fill()) {}
+        return true;
+    }
+
+    /// Whether the server closed, given no response was expected.
+    bool closedSilently()
+    {
+        size_t before = buf.length;
+        return fill() == false && buf.length == before;
+    }
+
+    void close() { sock.close(); }
+}
+
+string[] splitLines(string s)
+{
+    import std.array : split;
+    return s.split("\r\n");
+}
+
+string stripLeft(string s)
+{
+    while (s.length && (s[0] == ' ' || s[0] == '\t'))
+        s = s[1 .. $];
+    return s;
+}
+
+/// Send request alone on a fresh connection and read the response.
+Response exchange(const(char)[] request)
+{
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send(request);
+    return c.read();
+}
+
+void testKeepAlive()
+{
+    writeln("test: keep-alive");
+    Client c = Client.open();
+    scope(exit) c.close();
+    foreach (i; 0 .. 3)
+    {
+        c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Response r = c.read();
+        check(r.status == 200 && r.body_ == "hello", text("request ", i, ": ", r));
+        check("connection" !in r.headers, "unexpected Connection header");
+        check("date" in r.headers && r.headers["date"].length == 29, "missing or bad Date");
+    }
+}
+
+void testPipelining()
+{
+    writeln("test: pipelining");
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n" ~
+        "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nabc" ~
+        "GET /query?a=1&b=x+y%21 HTTP/1.1\r\nHost: t\r\n\r\n");
+    Response r1 = c.read();
+    Response r2 = c.read();
+    Response r3 = c.read();
+    check(r1.body_ == "hello", text("first: ", r1));
+    check(r2.body_ == "abc", text("second: ", r2));
+    check(r3.body_ == "1|x y!", text("third: ", r3));
+}
+
+void testHTTP10()
+{
+    writeln("test: HTTP/1.0");
+    {
+        Client c = Client.open();
+        scope(exit) c.close();
+        c.send("GET / HTTP/1.0\r\n\r\n");
+        Response r = c.read();
+        check(r.status == 200 && r.body_ == "hello", text(r));
+        check(r.headers.get("connection", "") == "close", "expected Connection: close");
+        check(c.closed(), "expected close");
+    }
+    {
+        Client c = Client.open();
+        scope(exit) c.close();
+        foreach (i; 0 .. 2)
+        {
+            c.send("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+            Response r = c.read();
+            check(r.status == 200, text(r));
+            check(r.headers.get("connection", "") == "keep-alive", "expected Connection: keep-alive");
+        }
+    }
+}
+
+void testConnectionClose()
+{
+    writeln("test: Connection: close");
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    Response r = c.read();
+    check(r.status == 200, text(r));
+    check(r.headers.get("connection", "") == "close", "expected Connection: close");
+    check(c.closed(), "expected close");
+}
+
+void testHead()
+{
+    writeln("test: HEAD");
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("HEAD /head HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    Response r = c.read(true);
+    check(r.status == 200, text(r));
+    check(r.headers.get("content-length", "") == "5", "expected Content-Length of the omitted body");
+    Response r2 = c.read();
+    check(r2.body_ == "hello", text("body leaked into the next response: ", r2));
+}
+
+void testChunked()
+{
+    writeln("test: chunked body");
+    Response r = exchange("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n" ~
+        "5\r\nhello\r\n7;ext=x\r\n, world\r\n0\r\nTrailer: y\r\n\r\n");
+    check(r.status == 200 && r.body_ == "hello, world", text(r));
+
+    // One byte at a time
+    Client c = Client.open();
+    scope(exit) c.close();
+    string req = "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n" ~
+        "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    foreach (char ch; req)
+    {
+        c.send([ch]);
+        Thread.sleep(dur!"msecs"(1));
+    }
+    r = c.read();
+    check(r.status == 200 && r.body_ == "abcde", text("byte by byte: ", r));
+
+    r = exchange("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n");
+    check(r.status == 400, text("bad chunk size: ", r));
+}
+
+void testLargeBody()
+{
+    writeln("test: large bodies both ways");
+    enum SIZE = 3 * 1024 * 1024 + 7;
+    char[] big = new char[](SIZE);
+    foreach (i, ref char ch; big)
+        ch = cast(char)('a' + i % 26);
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send(text("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: ", SIZE, "\r\n\r\n"));
+    c.send(big);
+    Response r = c.read();
+    check(r.status == 200 && r.body_ == big, text("status ", r.status, ", length ", r.body_.length));
+
+    c.send("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
+    r = c.read();
+    check(r.status == 200 && r.body_.length == 1024 * 1024, text("big reply length ", r.body_.length));
+}
+
+void testMalformed()
+{
+    writeln("test: malformed requests");
+    struct Case { string req; int status; }
+    Case[] cases = [
+        Case("GET / HTTP/1.1\r\n\r\n", 400),                                      // no Host
+        Case("GET /  HTTP/1.1\r\nHost: t\r\n\r\n", 400),                         // double space
+        Case("GET / HTTP/1.1\nHost: t\r\n\r\n", 400),                             // bare LF
+        Case("GET / HTTP/1.1\r\nHost : t\r\n\r\n", 400),                          // space before colon
+        Case("GET / HTTP/1.1\r\nHost: t\r\n folded\r\n\r\n", 400),                // obs-fold
+        Case("GET / HTTP/2.0\r\nHost: t\r\n\r\n", 505),
+        Case("GET nope HTTP/1.1\r\nHost: t\r\n\r\n", 400),
+        Case("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", 400),
+        Case("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", 400),
+        Case("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: -1\r\n\r\n", 400),
+        Case("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\n\r\n", 501),
+        Case("GET /a%00b HTTP/1.1\r\nHost: t\r\n\r\n", 400),
+    ];
+    foreach (ref Case cs; cases)
+    {
+        Client c = Client.open();
+        scope(exit) c.close();
+        c.send(cs.req);
+        Response r = c.read();
+        check(r.status == cs.status, text(cs.req.to!string, " -> ", r.status, ", expected ", cs.status));
+        if (r.status >= 400)
+            check(c.closed(), text("expected close after ", r.status));
+    }
+}
+
+void testHeaderLimit()
+{
+    writeln("test: header size limit");
+    char[] big = new char[](10_000);
+    big[] = 'x';
+    Response r = exchange(text("GET / HTTP/1.1\r\nHost: t\r\nX-Big: ", big, "\r\n\r\n"));
+    check(r.status == 431, text("expected 431, got ", r.status));
+
+    // Never-ending head
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send(text("GET / HTTP/1.1\r\nX-Big: ", big));
+    r = c.read();
+    check(r.status == 431, text("unterminated: expected 431, got ", r.status));
+}
+
+void testExpectContinue()
+{
+    writeln("test: Expect: 100-continue");
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
+    Response interim = c.read();
+    check(interim.status == 100, text("expected 100, got ", interim.status));
+    c.send("data");
+    Response r = c.read();
+    check(r.status == 200 && r.body_ == "data", text(r));
+}
+
+void testUploadLimit()
+{
+    writeln("test: upload limit");
+    HTTPServer limited = new HTTPServer()
+        .maxUploadSize(8)
+        .post("/echo", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.copyBuffer(req.payload), "text/plain");
+            return REQUEST_OK;
+        });
+    limited.start("127.0.0.1", 0);
+    scope(exit) limited.stop();
+
+    Client c = Client.open(limited.port);
+    scope(exit) c.close();
+    c.send("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n");
+    Response r = c.read();
+    check(r.status == 413, text("chunked: expected 413, got ", r.status));
+
+    // Refused before the body is sent
+    Client c2 = Client.open(limited.port);
+    scope(exit) c2.close();
+    c2.send("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n");
+    r = c2.read();
+    check(r.status == 413, text("declared: expected 413, got ", r.status));
+}
+
+void testRouting()
+{
+    writeln("test: routing details");
+    Response r = exchange("GET /hello%20world HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 200 && r.body_ == "spaced", text("decoded path: ", r));
+    r = exchange("GET http://t/query?a=abs HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 200 && r.body_ == "abs|", text("absolute-form: ", r));
+    r = exchange("\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 200, text("leading empty lines: ", r));
+    r = exchange("GET /user/42 HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 200 && r.body_ == "42", text("pattern route: ", r));
+    r = exchange("GET /redirect HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 302 && r.headers.get("location", "") == "/", text("redirect: ", r));
+}
+
+void testHandlerMisbehaviour()
+{
+    writeln("test: handler misbehaviour");
+    Response r = exchange("GET /noreply HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 500, text("no reply: expected 500, got ", r.status));
+    r = exchange("GET /throw HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 500, text("throw: expected 500, got ", r.status));
+    r = exchange("GET /split HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 500 && "x-evil" !in r.headers, text("header injection: ", r));
+
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("GET /refuse HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(c.closedSilently(), "refused request should close without a response");
+}
+
+void testIdleTimeout()
+{
+    writeln("test: idle timeout");
+    HTTPServer quick = new HTTPServer()
+        .connectionTimeout(1)
+        .get("/", (ref HTTPRequest req) { req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain"); return REQUEST_OK; });
+    quick.start("127.0.0.1", 0);
+    scope(exit) quick.stop();
+
+    Client c = Client.open(quick.port);
+    scope(exit) c.close();
+    MonoTime start = MonoTime.currTime;
+    check(c.closedSilently(), "expected idle connection to be closed");
+    Duration took = MonoTime.currTime - start;
+    check(took >= dur!"msecs"(900) && took < dur!"msecs"(2500), text("closed after ", took));
+}
+
+void testMaxConnections()
+{
+    writeln("test: connection limit");
+    HTTPServer one = new HTTPServer()
+        .maxConnections(1)
+        .get("/", (ref HTTPRequest req) { req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain"); return REQUEST_OK; });
+    one.start("127.0.0.1", 0);
+    scope(exit) one.stop();
+
+    Client first = Client.open(one.port);
+    first.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(first.read().status == 200, "first connection not served");
+
+    Client second = Client.open(one.port);
+    scope(exit) second.close();
+    second.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(400));
+    second.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(second.fill() == false, "second connection served past the limit");
+
+    first.close();
+    second.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(3));
+    check(second.read().status == 200, "second connection not served once a slot freed up");
+}
+
+void testWebSocket()
+{
+    writeln("test: websocket echo");
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("GET /ws/room1 HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ~
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    Response r = c.read();
+    check(r.status == 101, text("expected 101, got ", r.status));
+    check(r.headers.get("sec-websocket-accept", "") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "bad accept key");
+
+    // Masked text frame "hi"
+    ubyte[4] mask = [1, 2, 3, 4];
+    ubyte[] frame = cast(ubyte[])[0x81, 0x82] ~ mask[] ~ [cast(ubyte)('h' ^ 1), cast(ubyte)('i' ^ 2)];
+    c.send(cast(char[])frame);
+
+    while (c.buf.length < 2)
+        if (c.fill() == false)
+            break;
+    size_t len = c.buf.length >= 2 ? c.buf[1] : 0;
+    while (c.buf.length < 2 + len)
+        if (c.fill() == false)
+            break;
+    check(c.buf.length >= 2 && c.buf[0] == 0x81, "expected an unmasked text frame");
+    check(c.buf.length >= 2 + len && cast(char[])c.buf[2 .. 2 + len] == "room1:hi",
+        text("unexpected echo ", cast(char[])c.buf));
+}
+
+/// Streams whose done callback ran
+shared int streamsDone;
+
+/// Body produced by the /stream route for n bytes.
+string streamPattern(size_t n)
+{
+    char[] s = new char[](n);
+    foreach (i, ref char c; s)
+        c = cast(char)('a' + i % 26);
+    return cast(string)s;
+}
+
+/// Wait until streamsDone reaches count, up to a second.
+bool streamsDoneReach(int count)
+{
+    import core.atomic : atomicLoad;
+
+    MonoTime until = MonoTime.currTime + dur!"seconds"(1);
+    while (atomicLoad(streamsDone) < count && MonoTime.currTime < until)
+        Thread.sleep(dur!"msecs"(5));
+    return atomicLoad(streamsDone) == count;
+}
+
+/// Stream n bytes of streamPattern, announcing the length when len is set and
+/// returning STREAM_WAIT before every piece when wait is set.
+int streamRoute(ref HTTPRequest req)
+{
+    import core.atomic : atomicOp;
+    import std.algorithm : min;
+
+    size_t total = to!size_t(req.param("n"));
+    bool announce = req.param("len") !is null;
+    bool wait = req.param("wait") !is null;
+    size_t sent;
+    bool waited;
+    req.replyStream(200, (ubyte[] buf)
+    {
+        if (wait && waited == false)
+        {
+            waited = true;
+            return STREAM_WAIT;
+        }
+        waited = false;
+        // Odd piece size, so pieces straddle the server's buffer
+        size_t n = min(buf.length, total - sent, 7001);
+        foreach (i; 0 .. n)
+            buf[i] = cast(ubyte)('a' + (sent + i) % 26);
+        sent += n;
+        return cast(ptrdiff_t)n;
+    }, "text/plain", announce ? cast(long)total : -1, () { atomicOp!"+="(streamsDone, 1); });
+    return REQUEST_OK;
+}
+
+void testStreaming()
+{
+    writeln("test: streaming");
+    int done;
+
+    Response r = exchange("GET /stream?n=50000&len HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.headers.get("content-length", "") == "50000" && "transfer-encoding" !in r.headers,
+        text("known length framing: ", r.headers));
+    check(r.body_ == streamPattern(50000), "known length body differs");
+    check(streamsDoneReach(++done), "done not called after known length stream");
+
+    Client c = Client.open();
+    scope(exit) c.close();
+    c.send("GET /stream?n=100000&wait HTTP/1.1\r\nHost: t\r\n\r\n");
+    r = c.read();
+    check(r.headers.get("transfer-encoding", "") == "chunked" && "content-length" !in r.headers,
+        text("chunked framing: ", r.headers));
+    check(r.eof == false && r.body_ == streamPattern(100000), text("chunked body differs, ", r.body_.length));
+    check(streamsDoneReach(++done), "done not called after chunked stream");
+    c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    r = c.read();
+    check(r.status == 200 && r.body_ == "hello", "keep-alive after chunked stream failed");
+
+    r = exchange("GET /stream?n=3000 HTTP/1.0\r\n\r\n");
+    check(r.headers.get("connection", "") == "close" && "content-length" !in r.headers &&
+        "transfer-encoding" !in r.headers, text("HTTP/1.0 framing: ", r.headers));
+    check(r.body_ == streamPattern(3000), "HTTP/1.0 body differs");
+    check(streamsDoneReach(++done), "done not called after HTTP/1.0 stream");
+
+    c = Client.open();
+    c.send("HEAD /stream?n=10&len HTTP/1.1\r\nHost: t\r\n\r\n");
+    r = c.read(true);
+    check(r.headers.get("content-length", "") == "10", "HEAD lost Content-Length");
+    check(streamsDoneReach(++done), "done not called after HEAD");
+    c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    r = c.read();
+    check(r.status == 200 && r.body_ == "hello", "HEAD on stream sent a body");
+
+    foreach (string path; ["/stream/short", "/stream/abort", "/stream/throw"])
+    {
+        r = exchange("GET " ~ path ~ " HTTP/1.1\r\nHost: t\r\n\r\n");
+        check(r.status == 200 && r.eof, text(path, " should cut the body: ", r));
+        check(streamsDoneReach(++done), text("done not called after ", path));
+    }
+}
+
+void main()
+{
+    import core.atomic : atomicOp;
+    import std.functional : toDelegate;
+
+    HTTPServer server = new HTTPServer()
+        .get("/stream", toDelegate(&streamRoute))
+        .head("/stream", toDelegate(&streamRoute))
+        .get("/stream/short", (ref HTTPRequest req)
+        {
+            bool once;
+            req.replyStream(200, (ubyte[] buf)
+            {
+                if (once)
+                    return 0;
+                once = true;
+                buf[0 .. 10] = 'x';
+                return 10;
+            }, "text/plain", 100, () { atomicOp!"+="(streamsDone, 1); });
+            return REQUEST_OK;
+        })
+        .get("/stream/abort", (ref HTTPRequest req)
+        {
+            bool once;
+            req.replyStream(200, (ubyte[] buf)
+            {
+                if (once)
+                    return STREAM_ABORT;
+                once = true;
+                buf[0 .. 5] = 'x';
+                return 5;
+            }, "text/plain", -1, () { atomicOp!"+="(streamsDone, 1); });
+            return REQUEST_OK;
+        })
+        .get("/stream/throw", (ref HTTPRequest req)
+        {
+            req.replyStream(200, (ubyte[] buf)
+            {
+                throw new Exception("reader failed");
+                return 0;
+            }, "text/plain", -1, () { atomicOp!"+="(streamsDone, 1); });
+            return REQUEST_OK;
+        })
+        .get("/", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+            return REQUEST_OK;
+        })
+        .head("/head", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+            return REQUEST_OK;
+        })
+        .post("/echo", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.copyBuffer(req.payload), "application/octet-stream");
+            return REQUEST_OK;
+        })
+        .get("/big", (ref HTTPRequest req)
+        {
+            HTTPReply reply = HTTPReply.create(1024 * 1024);
+            foreach (i; 0 .. 1024 * 1024)
+                reply.put('z');
+            req.reply(200, reply, "text/plain");
+            return REQUEST_OK;
+        })
+        .get("/query", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.copyBuffer(text(req.param("a"), "|", req.param("b"))), "text/plain");
+            return REQUEST_OK;
+        })
+        .get("/hello world", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("spaced"), "text/plain");
+            return REQUEST_OK;
+        })
+        .get("/user/:id", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.copyBuffer(req.params["id"]), "text/plain");
+            return REQUEST_OK;
+        })
+        .get("/redirect", (ref HTTPRequest req)
+        {
+            req.redirect(302, "/");
+            return REQUEST_OK;
+        })
+        .get("/noreply", (ref HTTPRequest req) { return REQUEST_OK; })
+        .get("/throw", (ref HTTPRequest req)
+        {
+            throw new Exception("boom");
+            return REQUEST_OK;
+        })
+        .get("/split", (ref HTTPRequest req)
+        {
+            req.addHeader("X-Ok", "1\r\nX-Evil: 1");
+            req.reply(200, HTTPReply.staticBuffer("nope"), "text/plain");
+            return REQUEST_OK;
+        })
+        .get("/refuse", (ref HTTPRequest req) { return REQUEST_REFUSE; })
+        .websocket("/ws/:room", (WebSocketConnection ws)
+        {
+            WSMessage msg = ws.receive();
+            ws.sendText(ws.params["room"] ~ ":" ~ msg.text);
+            ws.close();
+        });
+
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+    port = server.port();
+    writefln("Protocol tests (server on port %d)", port);
+
+    testKeepAlive();
+    testPipelining();
+    testHTTP10();
+    testConnectionClose();
+    testHead();
+    testChunked();
+    testLargeBody();
+    testMalformed();
+    testHeaderLimit();
+    testExpectContinue();
+    testUploadLimit();
+    testRouting();
+    testHandlerMisbehaviour();
+    testIdleTimeout();
+    testMaxConnections();
+    testStreaming();
+    testWebSocket();
+
+    writeln();
+    if (failures > 0)
+    {
+        writefln("%d check(s) FAILED", failures);
+        import core.stdc.stdlib : exit;
+        exit(1);
+    }
+    writeln("All tests passed.");
+}
