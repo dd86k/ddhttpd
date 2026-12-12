@@ -5,92 +5,136 @@ import core.thread.osthread : Thread;
 import std.conv : text;
 import std.socket : Address, Socket;
 import ddhttpd.daemon;
-import ddhttpd.http : equalsIgnoreCase, formatDecimal, percentDecode, queryArgument;
+import ddhttpd.http : equalsIgnoreCase, formatDecimal, percentDecode,
+    queryArgument, reasonPhrase;
 import ddhttpd.transport : Transport;
+import ddhttpd.utils : escapeHtml;
 import ddhttpd.websocket : WebSocketConnection, ws_compute_accept, ws_start;
 
 public import ddhttpd.daemon : StreamReader, STREAM_WAIT, STREAM_ABORT;
 
 /// Printable ddhttpd version
-enum DDHTTPD_VERSION = "0.0.1";
+enum DDHTTPD_VERSION = "0.1.0";
 
 /// Request ok.
 enum REQUEST_OK     = 1;
 /// Request not ok, the connection is dropped.
 enum REQUEST_REFUSE = 0;
 
-// Start flags
-
-/// Print debug messages to stderr.
-enum START_DEBUG      = 1;
-/// Use IPv6 only.
-enum START_IPV6       = 2;
-/// Use IPv4 and IPv6.
-enum START_DUAL_STACK = 4 | START_IPV6;
-
-// Common Content-Type values
-enum ContentType
+/// Flags for HTTPServer.start.
+enum StartFlags : uint
 {
-    text_html   = "text/html",
-    text_plain  = "text/plain",
-    application_json = "application/json",
-    application_xml  = "application/xml",
+    none      = 0,
+    /// Print debug messages to stderr.
+    debugLog  = 1,
+    /// Listen on IPv6 only.
+    ipv6      = 2,
+    /// Listen on IPv6 and IPv4.
+    dualStack = 4 | ipv6,
 }
 
-// NOTE: Having multiple classes only increases management on the client side
-//       Having to check for specific exception classes suck both client and server side
-//       These enums help when constructing a HttpServerException
-enum HTTPStatus
+/// Common Content-Type values.
+enum ContentType : string
 {
-    ok = 200,
-    badRequest = 400,
-    notFound = 404,
-    methodNotAllowed = 405,
-    payloadTooLarge = 413,
-}
-enum HTTPMsg
-{
-    ok = "OK",
-    badRequest = "Bad Request",
-    notFound = "Not Found",
-    methodNotAllowed = "Method Not Allowed",
-    payloadTooLarge = "Content Too Large",
+    textHtml        = "text/html",
+    textPlain       = "text/plain",
+    textCss         = "text/css",
+    textJavascript  = "text/javascript",
+    textEventStream = "text/event-stream",
+    applicationJson = "application/json",
+    applicationXml  = "application/xml",
+    applicationOctetStream = "application/octet-stream",
 }
 
-class HttpServerException : Exception
+/// HTTP status codes, see RFC 9110.
+enum HTTPStatus : int
 {
-    this(int code_, string message_,
-        HTTPRequest request,
-        size_t line = __LINE__, string file = __FILE__)
+    continue_                   = 100,
+    switchingProtocols          = 101,
+    ok                          = 200,
+    created                     = 201,
+    accepted                    = 202,
+    nonAuthoritativeInformation = 203,
+    noContent                   = 204,
+    resetContent                = 205,
+    partialContent              = 206,
+    multipleChoices             = 300,
+    movedPermanently            = 301,
+    found                       = 302,
+    seeOther                    = 303,
+    notModified                 = 304,
+    temporaryRedirect           = 307,
+    permanentRedirect           = 308,
+    badRequest                  = 400,
+    unauthorized                = 401,
+    paymentRequired             = 402,
+    forbidden                   = 403,
+    notFound                    = 404,
+    methodNotAllowed            = 405,
+    notAcceptable               = 406,
+    proxyAuthenticationRequired = 407,
+    requestTimeout              = 408,
+    conflict                    = 409,
+    gone                        = 410,
+    lengthRequired              = 411,
+    preconditionFailed          = 412,
+    contentTooLarge             = 413,
+    uriTooLong                  = 414,
+    unsupportedMediaType        = 415,
+    rangeNotSatisfiable         = 416,
+    expectationFailed           = 417,
+    misdirectedRequest          = 421,
+    unprocessableContent        = 422,
+    tooEarly                    = 425,
+    upgradeRequired             = 426,
+    preconditionRequired        = 428,
+    tooManyRequests             = 429,
+    requestHeaderFieldsTooLarge = 431,
+    unavailableForLegalReasons  = 451,
+    internalServerError         = 500,
+    notImplemented              = 501,
+    badGateway                  = 502,
+    serviceUnavailable          = 503,
+    gatewayTimeout              = 504,
+    httpVersionNotSupported     = 505,
+}
+
+/// Thrown by a handler to answer with an error page for status.
+///
+/// Without an onError handler, the page shows msg, HTML-escaped, or the
+/// standard reason phrase when msg is null.
+class HTTPServerException : Exception
+{
+    ///
+    this(int status, string msg = null,
+        string file = __FILE__, size_t line = __LINE__)
     {
-        code = code_;
-        path = request.path;
-        method = request.method;
-        super(message_, file, line);
+        this.status = status;
+        super(msg ? msg : reasonPhrase(status), file, line);
     }
-    
-    int code;
-    string path;
-    string method;
+
+    /// HTTP status code to answer with.
+    int status;
 }
 
+/// Response body for HTTPRequest.reply.
 struct HTTPReply
 {
-    /// Create a reply that contains dynamically grown data and will be freed
-    /// once sent, best in most cases.
-    static HTTPReply create(size_t init = 4096)
+    /// Create a malloc'd reply that grows as it is written and gets freed
+    /// once sent, starting with size bytes of capacity.
+    static HTTPReply create(size_t size = 4096)
     {
         import core.stdc.stdlib : malloc;
         HTTPReply r;
-        r.buffer = cast(char*)malloc(init);
+        r.buffer = cast(char*)malloc(size);
         if (r.buffer == null)
             throw new Exception("malloc failed");
-        r.capacity = init;
+        r.capacity = size;
         r.mode = BodyMemory.mustFree;
         return r;
     }
 
-    /// Create a new reply with persistent static immutable data.
+    /// Create a reply referencing data, which must outlive the response.
     static HTTPReply staticBuffer(inout(void)[] data)
     {
         HTTPReply r;
@@ -100,7 +144,7 @@ struct HTTPReply
         return r;
     }
 
-    /// Create a reply with small dynamic data, best for stack/temporary data.
+    /// Create a reply copied from data when sent, for stack or temporary data.
     static HTTPReply copyBuffer(const(void)[] data)
     {
         HTTPReply r;
@@ -110,6 +154,7 @@ struct HTTPReply
         return r;
     }
 
+    /// Resize the buffer of a create() reply to newcap bytes.
     void reserve(size_t newcap)
     {
         import core.stdc.stdlib : realloc;
@@ -121,48 +166,56 @@ struct HTTPReply
         capacity = newcap;
     }
 
-    void ensurecap(size_t incoming)
-    {
-        if (length + incoming <= capacity)
-            return;
-        size_t newcap = capacity;
-        while (newcap < length + incoming)
-            newcap = newcap + (newcap >> 1) + PAGESIZE; // grow by 1.5x + page
-        reserve(newcap);
-    }
-
+    /// Append data.
     void put(const(char)[] data)
     {
-        ensurecap(data.length);
+        ensureCapacity(data.length);
         buffer[length .. length + data.length] = data[];
         length += data.length;
     }
 
+    /// Append c.
     void put(char c)
     {
-        ensurecap(1);
+        ensureCapacity(1);
         buffer[length] = c;
         length += 1;
     }
 
+    /// Append args formatted with fmt, as std.format.
     void writef(Args...)(string fmt, Args args)
     {
         import std.format : formattedWrite;
         formattedWrite(this, fmt, args);
     }
 
+    /// Body written so far.
     const(char)[] opSlice()
     {
         return buffer[0 .. length];
     }
 
+    /// Body length in bytes.
     size_t size()
     {
         return length;
     }
 
 private:
-    enum PAGESIZE = 4096; // HACK
+    /// Bytes added on top of 1.5x growth, so small replies do not realloc on every put.
+    enum GROWTH_PAD = 4096;
+
+    /// Grow the buffer to fit incoming more bytes.
+    void ensureCapacity(size_t incoming)
+    {
+        if (length + incoming <= capacity)
+            return;
+        size_t newcap = capacity;
+        while (newcap < length + incoming)
+            newcap += (newcap >> 1) + GROWTH_PAD;
+        reserve(newcap);
+    }
+
     char *buffer;
     size_t capacity;
     size_t length;
@@ -245,12 +298,16 @@ unittest
     assert(reply[] == "stack");
 }
 
+/// Request passed to a route handler.
 struct HTTPRequest
 {
+    /// Request method, like "GET".
     string method;
+    /// Percent-decoded path, without the query string.
     string path;
+    /// Request body.
     ubyte[] payload;
-    /// URL parameters
+    /// Pattern route captures, like params["id"] for "/user/:id".
     string[string] params;
     
     /// Constructed by this module for each request
@@ -305,11 +362,11 @@ struct HTTPRequest
     /// Send a JSON response.
     void replyJSON(int http_code, const(char)[] json_body)
     {
-        reply(http_code, HTTPReply.copyBuffer(json_body), "application/json");
+        reply(http_code, HTTPReply.copyBuffer(json_body), ContentType.applicationJson);
     }
 
-    /// GET parameter, "" when given without a value, null when absent.
-    string param(string key)
+    /// Query string argument key, "" when given without a value, null when absent.
+    string query(string key)
     {
         return queryArgument(connection.head.query, key);
     }
@@ -319,14 +376,13 @@ private:
     ResponseHeader[] response_headers;
 }
 
+/// HTTP server, configured by chaining calls before start().
 class HTTPServer
 {
+    /// Answer exceptions thrown by route handlers with handler, which must
+    /// reply or refuse. null restores the default error pages.
     typeof(this) onError(int delegate(ref HTTPRequest, Exception) handler)
     {
-        if (!handler)
-            throw new Exception("Need handler function");
-        
-        // Allow setting null or other handlers
         state.on_error_exception = handler;
         return this;
     }
@@ -403,7 +459,8 @@ class HTTPServer
         return this;
     }
 
-    // Add a route
+    /// Route method requests for path to handler. A path with ":name"
+    /// segments is a pattern, its captures go in HTTPRequest.params.
     typeof(this) addRoute(string method, string path, int delegate(ref HTTPRequest) handler)
     {
         if (!method)
@@ -436,48 +493,56 @@ class HTTPServer
         
         return this;
     }
-    
+
+    /// Route GET requests for path to handler.
     typeof(this) get(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("GET", path, handler);
     }
-    
+
+    /// Route HEAD requests for path to handler.
     typeof(this) head(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("HEAD", path, handler);
     }
-    
+
+    /// Route OPTIONS requests for path to handler.
     typeof(this) options(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("OPTIONS", path, handler);
     }
-    
+
+    /// Route TRACE requests for path to handler.
     typeof(this) trace(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("TRACE", path, handler);
     }
-    
+
+    /// Route PUT requests for path to handler.
     typeof(this) put(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("PUT", path, handler);
     }
-    
+
+    /// Route POST requests for path to handler.
     typeof(this) post(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("POST", path, handler);
     }
-    
+
+    /// Route PATCH requests for path to handler.
     typeof(this) patch(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("PATCH", path, handler);
     }
-    
+
+    /// Route DELETE requests for path to handler.
     typeof(this) delete_(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("DELETE", path, handler);
     }
-    
-    // Not commonly use at application level
+
+    /// Route CONNECT requests for path to handler.
     typeof(this) connect(string path, int delegate(ref HTTPRequest) handler)
     {
         return addRoute("CONNECT", path, handler);
@@ -545,8 +610,8 @@ class HTTPServer
             throw failure;
     }
     
-    // Start daemon mode
-    void start(ushort port, int flags = 0)
+    /// Start serving on port of every local address, 0 to let the system pick one.
+    void start(ushort port, StartFlags flags = StartFlags.none)
     {
         startDaemon(null, port, flags);
     }
@@ -560,12 +625,12 @@ class HTTPServer
     ///   address = Address to bind the listening socket to.
     ///   port = Port to listen on, 0 to let the system pick one.
     ///   flags = Additional start flags.
-    void start(string address, ushort port, int flags = 0)
+    void start(string address, ushort port, StartFlags flags = StartFlags.none)
     {
         if (!address)
             throw new Exception("Address required");
 
-        startDaemon(resolveBindAddress(address, port, (flags & START_IPV6) != 0), port, flags);
+        startDaemon(resolveBindAddress(address, port, (flags & StartFlags.ipv6) != 0), port, flags);
     }
 
     /// Start daemon mode, binding the listening socket to an already resolved
@@ -573,7 +638,7 @@ class HTTPServer
     /// Params:
     ///   address = Address to bind the listening socket to.
     ///   flags = Additional start flags.
-    void start(Address address, int flags = 0)
+    void start(Address address, StartFlags flags = StartFlags.none)
     {
         if (!address)
             throw new Exception("Address required");
@@ -584,7 +649,7 @@ class HTTPServer
 private:
 
     /// Open the listening socket and start one event loop thread per pool slot.
-    void startDaemon(Address address, ushort port, int flags)
+    void startDaemon(Address address, ushort port, StartFlags flags)
     {
         if (state.loops.length)
             throw new Exception("Already started");
@@ -594,8 +659,8 @@ private:
             import std.socket : AddressFamily;
 
             if (address.addressFamily == AddressFamily.INET6)
-                flags |= START_IPV6;
-            else if (flags & START_IPV6)
+                flags |= StartFlags.ipv6;
+            else if (flags & StartFlags.ipv6)
                 throw new Exception(text("IPv6 requested with non-IPv6 address '",
                     address.toAddrString(), "'"));
         }
@@ -608,7 +673,7 @@ private:
         state.listener.blocking = false;
         state.bound_port = addressPort(state.listener.localAddress);
 
-        state.config.debugLog = (flags & START_DEBUG) != 0;
+        state.config.debugLog = (flags & StartFlags.debugLog) != 0;
         state.config.handler = &serve;
 
         // Each loop thread keeps this instance reachable through its loop and
@@ -630,7 +695,7 @@ private:
     }
 
     /// Create the socket every event loop accepts from.
-    static Socket createListener(Address address, ushort port, int flags)
+    static Socket createListener(Address address, ushort port, StartFlags flags)
     {
         import std.socket : AddressFamily, Internet6Address, InternetAddress,
             ProtocolType, SocketOption, SocketOptionLevel, SocketType;
@@ -644,7 +709,7 @@ private:
             import core.sys.posix.sys.socket : SOMAXCONN;
 
         AddressFamily family = address ? address.addressFamily :
-            (flags & START_IPV6 ? AddressFamily.INET6 : AddressFamily.INET);
+            (flags & StartFlags.ipv6 ? AddressFamily.INET6 : AddressFamily.INET);
 
         Socket sock = new Socket(family, SocketType.STREAM, ProtocolType.TCP);
         scope(failure) sock.close();
@@ -653,7 +718,7 @@ private:
 
         if (family == AddressFamily.INET6)
             sock.setOption(SocketOptionLevel.IPV6, SocketOption.IPV6_V6ONLY,
-                (flags & START_DUAL_STACK) == START_DUAL_STACK ? 0 : 1);
+                (flags & StartFlags.dualStack) == StartFlags.dualStack ? 0 : 1);
 
         version (linux)
         {
@@ -717,7 +782,7 @@ private:
                 }
             }
 
-            throw new HttpServerException(HTTPStatus.notFound, HTTPMsg.notFound, req);
+            throw new HTTPServerException(HTTPStatus.notFound);
         }
         catch (Exception ex)
         {
@@ -733,21 +798,20 @@ private:
                 // The handler's headers may be what failed
                 req.response_headers = null;
 
-                if (HttpServerException hex = cast(HttpServerException)ex)
+                if (HTTPServerException hex = cast(HTTPServerException)ex)
                 {
                     char[20] num = void;
                     const(char)[] page = "<!DOCTYPE html><html><body>" ~
-                        formatDecimal(hex.code, num) ~ " - " ~ hex.msg ~ "</body></html>";
-                    req.reply(hex.code, HTTPReply.copyBuffer(page), `text/html`);
+                        formatDecimal(hex.status, num) ~ " - " ~ escapeHtml(hex.msg) ~
+                        "</body></html>";
+                    req.reply(hex.status, HTTPReply.copyBuffer(page), ContentType.textHtml);
                 }
                 else
                 {
-                    req.reply(
-                        500,
+                    req.reply(HTTPStatus.internalServerError,
                         HTTPReply.staticBuffer(
                             `<!DOCTYPE html><html><body>Internal server error</body></html>`),
-                        `text/html`
-                    );
+                        ContentType.textHtml);
                 }
                 return REQUEST_OK;
             }

@@ -1,9 +1,12 @@
+/// Helpers for building responses.
 module ddhttpd.utils;
 
-string escapeHtml(string text)
+/// Escape text for use in HTML content and quoted attribute values.
+string escapeHtml(const(char)[] text)
 {
-    import std.array : appender;
-    auto result = appender!string;
+    import std.array : Appender;
+    Appender!string result;
+    result.reserve(text.length);
     foreach (char c; text)
     {
         switch (c)
@@ -21,4 +24,6 @@ string escapeHtml(string text)
 unittest
 {
     assert(escapeHtml("test<example>") == "test&lt;example&gt;");
+    assert(escapeHtml(`a&"b'`) == "a&amp;&quot;b&#39;");
+    assert(escapeHtml("") == "");
 }

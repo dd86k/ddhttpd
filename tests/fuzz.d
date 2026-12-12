@@ -186,7 +186,7 @@ void serveTarget(const(ubyte)[] data)
         .get("/", (ref HTTPRequest req) => answer(req, "ok"))
         .post("/echo", (ref HTTPRequest req) => answer(req, cast(const(char)[])req.payload))
         .get("/user/:id", (ref HTTPRequest req) => answer(req, req.params["id"]))
-        .get("/q", (ref HTTPRequest req) => answer(req, req.param("a")))
+        .get("/q", (ref HTTPRequest req) => answer(req, req.query("a")))
         .get("/s", (ref HTTPRequest req) => streamFive(req));
     server.start("127.0.0.1", 0);
     scope(exit) server.stop();

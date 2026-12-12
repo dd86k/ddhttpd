@@ -7,7 +7,7 @@ import ddhttpd.net : POLLIN, POLLOUT, waitSocket;
 import ddhttpd.transport;
 
 /// WebSocket frame opcodes per RFC 6455.
-enum WSOpcode : ubyte
+enum WebSocketOpcode : ubyte
 {
     continuation = 0x0,
     text         = 0x1,
@@ -18,10 +18,10 @@ enum WSOpcode : ubyte
 }
 
 /// A received WebSocket message, assembled from one or more frames.
-struct WSMessage
+struct WebSocketMessage
 {
-    WSOpcode opcode;
-    ubyte[]  data;
+    WebSocketOpcode opcode;
+    ubyte[]         data;
 
     /// Payload as a UTF-8 string. Only meaningful when opcode == text.
     string text() const @property { return cast(string)data; }
@@ -34,19 +34,19 @@ struct WebSocketConnection
     /// Send a text message.
     void sendText(string payload)
     {
-        send_frame(WSOpcode.text, cast(const(ubyte)[])payload);
+        send_frame(WebSocketOpcode.text, cast(const(ubyte)[])payload);
     }
 
     /// Send a binary message.
     void sendBinary(const(ubyte)[] payload)
     {
-        send_frame(WSOpcode.binary, payload);
+        send_frame(WebSocketOpcode.binary, payload);
     }
 
     /// Send a ping frame.
     void sendPing(const(ubyte)[] payload = null)
     {
-        send_frame(WSOpcode.ping, payload);
+        send_frame(WebSocketOpcode.ping, payload);
     }
 
     /// Send a close frame and mark the connection closed on this side.
@@ -60,15 +60,15 @@ struct WebSocketConnection
         buf[1] = cast(ubyte)(code & 0xFF);
         size_t rlen = reason.length > 123 ? 123 : reason.length;
         buf[2 .. 2 + rlen] = cast(const(ubyte)[])reason[0 .. rlen];
-        send_frame(WSOpcode.close, buf[0 .. 2 + rlen]);
+        send_frame(WebSocketOpcode.close, buf[0 .. 2 + rlen]);
     }
 
     /// Block until the next application message arrives.
     /// Returns text, binary, or close frames. Handles pings internally.
-    WSMessage receive()
+    WebSocketMessage receive()
     {
-        ubyte[]  frag_payload;
-        WSOpcode frag_opcode;
+        ubyte[]         frag_payload;
+        WebSocketOpcode frag_opcode;
 
         while (true)
         {
@@ -76,30 +76,30 @@ struct WebSocketConnection
 
             switch (f.opcode)
             {
-                case WSOpcode.ping:
-                    send_frame(WSOpcode.pong, f.payload);
+                case WebSocketOpcode.ping:
+                    send_frame(WebSocketOpcode.pong, f.payload);
                     continue;
 
-                case WSOpcode.pong:
+                case WebSocketOpcode.pong:
                     continue;
 
-                case WSOpcode.close:
+                case WebSocketOpcode.close:
                     if (!atomicLoad(closed))
                     {
                         atomicStore(closed, true);
-                        send_frame(WSOpcode.close, f.payload);
+                        send_frame(WebSocketOpcode.close, f.payload);
                     }
-                    return WSMessage(WSOpcode.close, f.payload);
+                    return WebSocketMessage(WebSocketOpcode.close, f.payload);
 
-                case WSOpcode.continuation:
+                case WebSocketOpcode.continuation:
                     frag_payload ~= f.payload;
                     if (f.fin)
-                        return WSMessage(frag_opcode, frag_payload);
+                        return WebSocketMessage(frag_opcode, frag_payload);
                     continue;
 
                 default: // text or binary
                     if (f.fin)
-                        return WSMessage(f.opcode, f.payload);
+                        return WebSocketMessage(f.opcode, f.payload);
                     frag_opcode  = f.opcode;
                     frag_payload = f.payload;
                     continue;
@@ -107,6 +107,7 @@ struct WebSocketConnection
         }
     }
 
+    /// Whether a close frame was sent or received.
     bool isClosed() const @property { return atomicLoad(closed); }
 
     /// URL parameters extracted from a pattern route (e.g. /ws/:id → params["id"]).
@@ -134,12 +135,12 @@ private:
 
     private struct WSFrame
     {
-        bool     fin;
-        WSOpcode opcode;
-        ubyte[]  payload;
+        bool            fin;
+        WebSocketOpcode opcode;
+        ubyte[]         payload;
     }
 
-    void send_frame(WSOpcode opcode, const(ubyte)[] payload)
+    void send_frame(WebSocketOpcode opcode, const(ubyte)[] payload)
     {
         ubyte[10] hdr = void;
         size_t hlen;
@@ -180,10 +181,10 @@ private:
         ubyte[2] hdr;
         recv_exact(hdr[]);
 
-        bool     fin    = (hdr[0] & 0x80) != 0;
-        WSOpcode opcode = cast(WSOpcode)(hdr[0] & 0x0F);
-        bool     masked = (hdr[1] & 0x80) != 0;
-        ulong    plen   = hdr[1] & 0x7F;
+        bool            fin    = (hdr[0] & 0x80) != 0;
+        WebSocketOpcode opcode = cast(WebSocketOpcode)(hdr[0] & 0x0F);
+        bool            masked = (hdr[1] & 0x80) != 0;
+        ulong           plen   = hdr[1] & 0x7F;
 
         if (plen == 126)
         {

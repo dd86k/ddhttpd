@@ -25,7 +25,7 @@ import ddhttpd;
 HTTPServer server = new HTTPServer()
     .get("/", (ref HTTPRequest req)
     {
-        req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+        req.reply(200, HTTPReply.staticBuffer("hello"), ContentType.textPlain);
         return REQUEST_OK;
     });
 server.start(8080);
@@ -44,7 +44,7 @@ server.get("/count", (ref HTTPRequest req)
         if (n == 10)
             return 0;
         return cast(ptrdiff_t)sformat(cast(char[])buf, "%d\n", n++).length;
-    }, "text/plain");
+    }, ContentType.textPlain);
     return REQUEST_OK;
 });
 ```
@@ -54,7 +54,7 @@ server.get("/count", (ref HTTPRequest req)
 Pick the `openssl` configuration, which links OpenSSL 3 (libssl, libcrypto):
 
 ```sdl
-dependency "ddhttpd" version="*"
+dependency "ddhttpd" version="~>0.1"
 subConfiguration "ddhttpd" "openssl"
 ```
 

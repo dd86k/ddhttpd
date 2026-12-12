@@ -420,7 +420,7 @@ void main()
         })
         .get("/n", (ref HTTPRequest req)
         {
-            req.reply(200, HTTPReply.copyBuffer(req.param("i")), "text/plain");
+            req.reply(200, HTTPReply.copyBuffer(req.query("i")), "text/plain");
             return REQUEST_OK;
         })
         .post("/echo", (ref HTTPRequest req)
@@ -448,8 +448,8 @@ void main()
         {
             while (true)
             {
-                WSMessage msg = ws.receive();
-                if (msg.opcode == WSOpcode.close)
+                WebSocketMessage msg = ws.receive();
+                if (msg.opcode == WebSocketOpcode.close)
                     return;
                 ws.sendText(msg.text);
             }

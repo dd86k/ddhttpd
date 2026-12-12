@@ -3,6 +3,7 @@ module tests.protocol;
 
 import core.thread : Thread;
 import core.time : Duration, dur, MonoTime;
+import std.algorithm.searching : canFind;
 import std.conv : text, to;
 import std.socket;
 import std.stdio;
@@ -435,6 +436,10 @@ void testHandlerMisbehaviour()
     check(r.status == 500, text("no reply: expected 500, got ", r.status));
     r = exchange("GET /throw HTTP/1.1\r\nHost: t\r\n\r\n");
     check(r.status == 500, text("throw: expected 500, got ", r.status));
+    r = exchange("GET /deny HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 403 && r.body_.canFind("403 - &lt;b&gt;no&lt;/b&gt;"), text("escaped error page: ", r));
+    r = exchange("GET /gone HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(r.status == 410 && r.body_.canFind("410 - Gone"), text("reason phrase page: ", r));
     r = exchange("GET /split HTTP/1.1\r\nHost: t\r\n\r\n");
     check(r.status == 500 && "x-evil" !in r.headers, text("header injection: ", r));
 
@@ -543,9 +548,9 @@ int streamRoute(ref HTTPRequest req)
     import core.atomic : atomicOp;
     import std.algorithm : min;
 
-    size_t total = to!size_t(req.param("n"));
-    bool announce = req.param("len") !is null;
-    bool wait = req.param("wait") !is null;
+    size_t total = to!size_t(req.query("n"));
+    bool announce = req.query("len") !is null;
+    bool wait = req.query("wait") !is null;
     size_t sent;
     bool waited;
     req.replyStream(200, (ubyte[] buf)
@@ -680,7 +685,7 @@ void main()
         })
         .get("/query", (ref HTTPRequest req)
         {
-            req.reply(200, HTTPReply.copyBuffer(text(req.param("a"), "|", req.param("b"))), "text/plain");
+            req.reply(200, HTTPReply.copyBuffer(text(req.query("a"), "|", req.query("b"))), "text/plain");
             return REQUEST_OK;
         })
         .get("/hello world", (ref HTTPRequest req)
@@ -704,6 +709,16 @@ void main()
             throw new Exception("boom");
             return REQUEST_OK;
         })
+        .get("/deny", (ref HTTPRequest req)
+        {
+            throw new HTTPServerException(HTTPStatus.forbidden, "<b>no</b>");
+            return REQUEST_OK;
+        })
+        .get("/gone", (ref HTTPRequest req)
+        {
+            throw new HTTPServerException(HTTPStatus.gone);
+            return REQUEST_OK;
+        })
         .get("/split", (ref HTTPRequest req)
         {
             req.addHeader("X-Ok", "1\r\nX-Evil: 1");
@@ -713,7 +728,7 @@ void main()
         .get("/refuse", (ref HTTPRequest req) { return REQUEST_REFUSE; })
         .websocket("/ws/:room", (WebSocketConnection ws)
         {
-            WSMessage msg = ws.receive();
+            WebSocketMessage msg = ws.receive();
             ws.sendText(ws.params["room"] ~ ":" ~ msg.text);
             ws.close();
         });
