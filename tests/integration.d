@@ -162,7 +162,6 @@ void testUploadLimit()
         .addRoute("POST", "/echo", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.payload), "application/octet-stream");
-            return REQUEST_OK;
         });
     limited.start(0);
     scope(exit) limited.stop();
@@ -205,7 +204,6 @@ void testAddressBinding()
         .addRoute("GET", "/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("bound"), "text/plain");
-            return REQUEST_OK;
         });
     bound.start("127.0.0.1", 0);
     scope(exit) bound.stop();
@@ -227,7 +225,7 @@ void testAddressBinding()
 
     // Unresolvable addresses are reported before reaching MHD
     HTTPServer bad = new HTTPServer()
-        .addRoute("GET", "/", (ref HTTPRequest req) { return REQUEST_OK; });
+        .addRoute("GET", "/", (ref HTTPRequest req) { });
     bool threw;
     try
         bad.start("no.such.host.invalid", 0);
@@ -244,7 +242,6 @@ void testIPv6Binding()
         .addRoute("GET", "/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("v6"), "text/plain");
-            return REQUEST_OK;
         });
 
     try
@@ -285,7 +282,6 @@ void testEventLoopThread()
             junk[0] = 1;
             check(Thread.getThis() !is null, "handler ran on an unregistered thread");
             req.reply(200, HTTPReply.staticBuffer("served"), "text/plain");
-            return REQUEST_OK;
         });
     served.start("127.0.0.1", 0);
 
@@ -337,7 +333,6 @@ void testThreadPool()
             // Long enough that a single threaded server could not overlap them
             Thread.sleep(dur!"msecs"(200));
             req.reply(200, HTTPReply.staticBuffer("slow"), "text/plain");
-            return REQUEST_OK;
         });
     pooled.threadPoolSize(POOL);
     pooled.start("127.0.0.1", 0);
@@ -400,7 +395,6 @@ void testPoolSizeValidation()
         .addRoute("GET", "/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain");
-            return REQUEST_OK;
         });
     running.start("127.0.0.1", 0);
     scope(exit) running.stop();
@@ -419,14 +413,12 @@ void main()
         .addRoute("GET", "/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer(HELLO_BODY), "text/plain");
-            return REQUEST_OK;
         })
         .addRoute("GET", "/with-headers", (ref HTTPRequest req)
         {
             req.addHeader("X-Custom", "test-value")
                .addHeader("Cache-Control", "no-cache");
             req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain");
-            return REQUEST_OK;
         })
         .addRoute("GET", "/echo-header", (ref HTTPRequest req)
         {
@@ -435,12 +427,10 @@ void main()
                 req.reply(200, HTTPReply.copyBuffer(val), "text/plain");
             else
                 req.reply(200, HTTPReply.staticBuffer(""), "text/plain");
-            return REQUEST_OK;
         })
         .addRoute("POST", "/echo", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.payload), "application/octet-stream");
-            return REQUEST_OK;
         })
     ;
 

@@ -26,10 +26,14 @@ HTTPServer server = new HTTPServer()
     .get("/", (ref HTTPRequest req)
     {
         req.reply(200, HTTPReply.staticBuffer("hello"), ContentType.textPlain);
-        return REQUEST_OK;
     });
 server.start(8080);
 ```
+
+A handler that returns without replying answers 500. Throw
+`HTTPServerException` for an error page, like
+`throw new HTTPServerException(HTTPStatus.notFound)`, or call `req.refuse()` to
+drop the connection without answering.
 
 Streaming: the reader fills a buffer each time the socket can take more, and
 returns the byte count, 0 at the end, `STREAM_WAIT` when nothing is ready yet,
@@ -45,7 +49,6 @@ server.get("/count", (ref HTTPRequest req)
             return 0;
         return cast(ptrdiff_t)sformat(cast(char[])buf, "%d\n", n++).length;
     }, ContentType.textPlain);
-    return REQUEST_OK;
 });
 ```
 

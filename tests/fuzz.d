@@ -213,14 +213,13 @@ void serveTarget(const(ubyte)[] data)
 }
 
 /// Reply 200 with a copy of text.
-int answer(ref HTTPRequest req, const(char)[] text_)
+void answer(ref HTTPRequest req, const(char)[] text_)
 {
     req.reply(200, HTTPReply.copyBuffer(text_), "text/plain");
-    return REQUEST_OK;
 }
 
 /// Stream five pieces of unknown total length, waiting before each.
-int streamFive(ref HTTPRequest req)
+void streamFive(ref HTTPRequest req)
 {
     int left = 5;
     bool waited;
@@ -235,7 +234,6 @@ int streamFive(ref HTTPRequest req)
         --left;
         return 3;
     }, "text/plain");
-    return REQUEST_OK;
 }
 
 /// Open a client connection to the local server on port.

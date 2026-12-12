@@ -395,7 +395,6 @@ void testUploadLimit()
         .post("/echo", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.payload), "text/plain");
-            return REQUEST_OK;
         });
     limited.start("127.0.0.1", 0);
     scope(exit) limited.stop();
@@ -447,6 +446,11 @@ void testHandlerMisbehaviour()
     scope(exit) c.close();
     c.send("GET /refuse HTTP/1.1\r\nHost: t\r\n\r\n");
     check(c.closedSilently(), "refused request should close without a response");
+
+    Client late = Client.open();
+    scope(exit) late.close();
+    late.send("GET /refuse-late HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(late.closedSilently(), "refuse after reply, through a copy, should drop the reply");
 }
 
 void testIdleTimeout()
@@ -454,7 +458,7 @@ void testIdleTimeout()
     writeln("test: idle timeout");
     HTTPServer quick = new HTTPServer()
         .connectionTimeout(1)
-        .get("/", (ref HTTPRequest req) { req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain"); return REQUEST_OK; });
+        .get("/", (ref HTTPRequest req) { req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain"); });
     quick.start("127.0.0.1", 0);
     scope(exit) quick.stop();
 
@@ -471,7 +475,7 @@ void testMaxConnections()
     writeln("test: connection limit");
     HTTPServer one = new HTTPServer()
         .maxConnections(1)
-        .get("/", (ref HTTPRequest req) { req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain"); return REQUEST_OK; });
+        .get("/", (ref HTTPRequest req) { req.reply(200, HTTPReply.staticBuffer("ok"), "text/plain"); });
     one.start("127.0.0.1", 0);
     scope(exit) one.stop();
 
@@ -543,7 +547,13 @@ bool streamsDoneReach(int count)
 
 /// Stream n bytes of streamPattern, announcing the length when len is set and
 /// returning STREAM_WAIT before every piece when wait is set.
-int streamRoute(ref HTTPRequest req)
+/// Refuse through a copy of req, as a helper taking it by value would.
+void refuseCopy(HTTPRequest req)
+{
+    req.refuse();
+}
+
+void streamRoute(ref HTTPRequest req)
 {
     import core.atomic : atomicOp;
     import std.algorithm : min;
@@ -568,7 +578,6 @@ int streamRoute(ref HTTPRequest req)
         sent += n;
         return cast(ptrdiff_t)n;
     }, "text/plain", announce ? cast(long)total : -1, () { atomicOp!"+="(streamsDone, 1); });
-    return REQUEST_OK;
 }
 
 void testStreaming()
@@ -636,7 +645,6 @@ void main()
                 buf[0 .. 10] = 'x';
                 return 10;
             }, "text/plain", 100, () { atomicOp!"+="(streamsDone, 1); });
-            return REQUEST_OK;
         })
         .get("/stream/abort", (ref HTTPRequest req)
         {
@@ -649,7 +657,6 @@ void main()
                 buf[0 .. 5] = 'x';
                 return 5;
             }, "text/plain", -1, () { atomicOp!"+="(streamsDone, 1); });
-            return REQUEST_OK;
         })
         .get("/stream/throw", (ref HTTPRequest req)
         {
@@ -658,22 +665,18 @@ void main()
                 throw new Exception("reader failed");
                 return 0;
             }, "text/plain", -1, () { atomicOp!"+="(streamsDone, 1); });
-            return REQUEST_OK;
         })
         .get("/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
-            return REQUEST_OK;
         })
         .head("/head", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
-            return REQUEST_OK;
         })
         .post("/echo", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.payload), "application/octet-stream");
-            return REQUEST_OK;
         })
         .get("/big", (ref HTTPRequest req)
         {
@@ -681,51 +684,47 @@ void main()
             foreach (i; 0 .. 1024 * 1024)
                 reply.put('z');
             req.reply(200, reply, "text/plain");
-            return REQUEST_OK;
         })
         .get("/query", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(text(req.query("a"), "|", req.query("b"))), "text/plain");
-            return REQUEST_OK;
         })
         .get("/hello world", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("spaced"), "text/plain");
-            return REQUEST_OK;
         })
         .get("/user/:id", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.params["id"]), "text/plain");
-            return REQUEST_OK;
         })
         .get("/redirect", (ref HTTPRequest req)
         {
             req.redirect(302, "/");
-            return REQUEST_OK;
         })
-        .get("/noreply", (ref HTTPRequest req) { return REQUEST_OK; })
+        .get("/noreply", (ref HTTPRequest req) { })
         .get("/throw", (ref HTTPRequest req)
         {
             throw new Exception("boom");
-            return REQUEST_OK;
         })
         .get("/deny", (ref HTTPRequest req)
         {
             throw new HTTPServerException(HTTPStatus.forbidden, "<b>no</b>");
-            return REQUEST_OK;
         })
         .get("/gone", (ref HTTPRequest req)
         {
             throw new HTTPServerException(HTTPStatus.gone);
-            return REQUEST_OK;
         })
         .get("/split", (ref HTTPRequest req)
         {
             req.addHeader("X-Ok", "1\r\nX-Evil: 1");
             req.reply(200, HTTPReply.staticBuffer("nope"), "text/plain");
-            return REQUEST_OK;
         })
-        .get("/refuse", (ref HTTPRequest req) { return REQUEST_REFUSE; })
+        .get("/refuse", (ref HTTPRequest req) { req.refuse(); })
+        .get("/refuse-late", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("nope"), "text/plain");
+            refuseCopy(req);
+        })
         .websocket("/ws/:room", (WebSocketConnection ws)
         {
             WebSocketMessage msg = ws.receive();

@@ -16,10 +16,10 @@ public import ddhttpd.daemon : StreamReader, STREAM_WAIT, STREAM_ABORT;
 /// Printable ddhttpd version
 enum DDHTTPD_VERSION = "0.1.0";
 
-/// Request ok.
-enum REQUEST_OK     = 1;
-/// Request not ok, the connection is dropped.
-enum REQUEST_REFUSE = 0;
+/// Route handler. Returning without a reply answers 500.
+alias RequestHandler = void delegate(ref HTTPRequest);
+/// Handler for exceptions thrown by route handlers, see HTTPServer.onError.
+alias ErrorHandler = void delegate(ref HTTPRequest, Exception);
 
 /// Flags for HTTPServer.start.
 enum StartFlags : uint
@@ -370,6 +370,13 @@ struct HTTPRequest
     {
         return queryArgument(connection.head.query, key);
     }
+
+    /// Drop the connection without answering, discarding any reply already
+    /// queued. Takes effect once the handler returns.
+    void refuse()
+    {
+        connection.refused = true;
+    }
     
 private:
     Connection connection;
@@ -379,9 +386,9 @@ private:
 /// HTTP server, configured by chaining calls before start().
 class HTTPServer
 {
-    /// Answer exceptions thrown by route handlers with handler, which must
-    /// reply or refuse. null restores the default error pages.
-    typeof(this) onError(int delegate(ref HTTPRequest, Exception) handler)
+    /// Answer exceptions thrown by route handlers with handler, which should
+    /// reply or refuse, or the request gets an empty 500. null restores the default error pages.
+    typeof(this) onError(ErrorHandler handler)
     {
         state.on_error_exception = handler;
         return this;
@@ -461,7 +468,7 @@ class HTTPServer
 
     /// Route method requests for path to handler. A path with ":name"
     /// segments is a pattern, its captures go in HTTPRequest.params.
-    typeof(this) addRoute(string method, string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) addRoute(string method, string path, RequestHandler handler)
     {
         if (!method)
             throw new Exception("Method required");
@@ -495,55 +502,55 @@ class HTTPServer
     }
 
     /// Route GET requests for path to handler.
-    typeof(this) get(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) get(string path, RequestHandler handler)
     {
         return addRoute("GET", path, handler);
     }
 
     /// Route HEAD requests for path to handler.
-    typeof(this) head(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) head(string path, RequestHandler handler)
     {
         return addRoute("HEAD", path, handler);
     }
 
     /// Route OPTIONS requests for path to handler.
-    typeof(this) options(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) options(string path, RequestHandler handler)
     {
         return addRoute("OPTIONS", path, handler);
     }
 
     /// Route TRACE requests for path to handler.
-    typeof(this) trace(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) trace(string path, RequestHandler handler)
     {
         return addRoute("TRACE", path, handler);
     }
 
     /// Route PUT requests for path to handler.
-    typeof(this) put(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) put(string path, RequestHandler handler)
     {
         return addRoute("PUT", path, handler);
     }
 
     /// Route POST requests for path to handler.
-    typeof(this) post(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) post(string path, RequestHandler handler)
     {
         return addRoute("POST", path, handler);
     }
 
     /// Route PATCH requests for path to handler.
-    typeof(this) patch(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) patch(string path, RequestHandler handler)
     {
         return addRoute("PATCH", path, handler);
     }
 
     /// Route DELETE requests for path to handler.
-    typeof(this) delete_(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) delete_(string path, RequestHandler handler)
     {
         return addRoute("DELETE", path, handler);
     }
 
     /// Route CONNECT requests for path to handler.
-    typeof(this) connect(string path, int delegate(ref HTTPRequest) handler)
+    typeof(this) connect(string path, RequestHandler handler)
     {
         return addRoute("CONNECT", path, handler);
     }
@@ -741,8 +748,8 @@ private:
         return sock;
     }
 
-    /// Route the request held by conn. Returns REQUEST_REFUSE to drop the connection.
-    int serve(Connection conn)
+    /// Route the request held by conn.
+    void serve(Connection conn)
     {
         string path = percentDecode(conn.head.path, false);
         foreach (char c; path)
@@ -750,7 +757,7 @@ private:
             {
                 // Would cut the path short for anything treating it as a C string
                 conn.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
-                return REQUEST_OK;
+                return;
             }
 
         HTTPRequest req = HTTPRequest(conn, methodString(conn.head.method), path);
@@ -788,7 +795,7 @@ private:
         {
             // Thrown after replying, the reply stands
             if (conn.responded)
-                return REQUEST_OK;
+                return;
 
             try
             {
@@ -813,10 +820,9 @@ private:
                             `<!DOCTYPE html><html><body>Internal server error</body></html>`),
                         ContentType.textHtml);
                 }
-                return REQUEST_OK;
             }
             catch (Exception)
-                return REQUEST_REFUSE;
+                conn.refused = true;
         }
     }
 
@@ -865,7 +871,7 @@ struct Route
 {
     string method;
     string path;
-    int delegate(ref HTTPRequest) handler;
+    RequestHandler handler;
 }
 
 struct WSRoute
@@ -879,7 +885,7 @@ struct ServerState
     Route[string][string] exact_routes;
     PathPattern[] pattern_routes;
     WSRoute[] ws_routes;
-    int delegate(ref HTTPRequest, Exception) on_error_exception;
+    ErrorHandler on_error_exception;
     /// Limits and dispatch shared with the event loops
     LoopConfig config;
     /// One per pool slot, empty until start()
@@ -917,13 +923,13 @@ string methodString(const(char)[] method)
 }
 
 /// Answer a WebSocket upgrade request, handing the connection to handler once switched.
-int ws_handle_upgrade(ref HTTPRequest req, void delegate(WebSocketConnection) handler)
+void ws_handle_upgrade(ref HTTPRequest req, void delegate(WebSocketConnection) handler)
 {
     const(char)[] key = req.connection.head.header("Sec-WebSocket-Key");
     if (key.length == 0)
     {
         req.connection.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
-        return REQUEST_OK;
+        return;
     }
 
     string[string] params = req.params;
@@ -934,7 +940,6 @@ int ws_handle_upgrade(ref HTTPRequest req, void delegate(WebSocketConnection) ha
     ];
     req.connection.upgrade(headers[],
         (Transport io, ubyte[] extra) { ws_start(io, extra, handler, params); });
-    return REQUEST_OK;
 }
 
 struct PathPattern
@@ -943,9 +948,9 @@ struct PathPattern
     bool[] isParam;         // [false, true, false]
     string[] paramNames;    // ["id"]
     string method;
-    int delegate(ref HTTPRequest) handler;
+    RequestHandler handler;
     
-    this(string method_, string pattern, int delegate(ref HTTPRequest) handler_)
+    this(string method_, string pattern, RequestHandler handler_)
     {
         method = method_;
         handler = handler_;

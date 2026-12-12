@@ -54,8 +54,8 @@ struct LoopConfig
     uint maxConnections = 1024;
     /// Report failures to stderr
     bool debugLog;
-    /// Run the route for a request. Returns 0 to drop the connection.
-    int delegate(Connection) handler;
+    /// Run the route for a request.
+    void delegate(Connection) handler;
     /// Connections currently open across all loops
     shared uint connections;
     version (DDHTTPD_OpenSSL)
@@ -261,6 +261,8 @@ final class Connection
     ubyte[] payload;
     /// Set once a response is queued for the current request
     bool responded;
+    /// Set when the handler wants the connection dropped without an answer
+    bool refused;
 
     /// Queue the response for the current request.
     void respond(int status, const(void)[] content, BodyMemory memory,
@@ -654,8 +656,9 @@ private:
     /// Hand the complete request to its route.
     void dispatch()
     {
-        int result = config.handler(this);
-        if (result == 0)
+        refused = false;
+        config.handler(this);
+        if (refused)
         {
             close();
             return;

@@ -416,17 +416,14 @@ void main()
         .get("/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
-            return REQUEST_OK;
         })
         .get("/n", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.query("i")), "text/plain");
-            return REQUEST_OK;
         })
         .post("/echo", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.copyBuffer(req.payload), "application/octet-stream");
-            return REQUEST_OK;
         })
         .get("/stream", (ref HTTPRequest req)
         {
@@ -442,7 +439,6 @@ void main()
                 sent += n;
                 return cast(ptrdiff_t)n;
             }, "text/plain");
-            return REQUEST_OK;
         })
         .websocket("/ws", (WebSocketConnection ws)
         {
