@@ -494,32 +494,177 @@ void testMaxConnections()
     check(second.read().status == 200, "second connection not served once a slot freed up");
 }
 
+/// Client frame with first header byte first (FIN, RSV, opcode), masked unless told.
+ubyte[] wsFrame(ubyte first, const(ubyte)[] payload, bool masked = true)
+{
+    ubyte bit = masked ? 0x80 : 0;
+    ubyte[] f = [first];
+    if (payload.length < 126)
+        f ~= cast(ubyte)(bit | payload.length);
+    else
+        f ~= [cast(ubyte)(bit | 126), cast(ubyte)(payload.length >> 8), cast(ubyte)payload.length];
+    if (masked == false)
+        return f ~ payload;
+
+    ubyte[4] mask = [1, 2, 3, 4];
+    f ~= mask[];
+    foreach (size_t i, ubyte b; payload)
+        f ~= cast(ubyte)(b ^ mask[i & 3]);
+    return f;
+}
+
+/// Frame sent by the server.
+struct Frame
+{
+    ubyte first;   /// FIN, RSV and opcode
+    ubyte[] payload;
+    bool eof;      /// Connection closed or quiet before a whole frame arrived
+}
+
+/// Read one server frame from c, short lengths only.
+Frame readFrame(ref Client c)
+{
+    Frame f;
+    while (c.buf.length < 2)
+        if (c.fill() == false)
+        {
+            f.eof = true;
+            return f;
+        }
+    size_t len = c.buf[1] & 0x7F;
+    while (c.buf.length < 2 + len)
+        if (c.fill() == false)
+        {
+            f.eof = true;
+            return f;
+        }
+    f.first = c.buf[0];
+    f.payload = c.buf[2 .. 2 + len].dup;
+    c.buf = c.buf[2 + len .. $];
+    return f;
+}
+
+/// Status code of close frame f, or 0 when f is something else.
+int closeCode(Frame f)
+{
+    if (f.first != 0x88 || f.payload.length < 2)
+        return 0;
+    return f.payload[0] << 8 | f.payload[1];
+}
+
+/// Upgrade c to a WebSocket on path. False unless the server switched.
+bool wsOpen(ref Client c, string path)
+{
+    c.send("GET " ~ path ~ " HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ~
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    Response r = c.read();
+    return r.status == 101 &&
+        r.headers.get("sec-websocket-accept", "") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+}
+
 void testWebSocket()
 {
     writeln("test: websocket echo");
     Client c = Client.open();
     scope(exit) c.close();
-    c.send("GET /ws/room1 HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ~
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
-    Response r = c.read();
-    check(r.status == 101, text("expected 101, got ", r.status));
-    check(r.headers.get("sec-websocket-accept", "") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "bad accept key");
+    check(wsOpen(c, "/ws/room1"), "upgrade failed");
+    c.send(cast(char[])wsFrame(0x81, cast(const(ubyte)[])"hi"));
+    Frame f = readFrame(c);
+    check(f.first == 0x81 && f.payload == "room1:hi", text("unexpected echo ", f));
+}
 
-    // Masked text frame "hi"
-    ubyte[4] mask = [1, 2, 3, 4];
-    ubyte[] frame = cast(ubyte[])[0x81, 0x82] ~ mask[] ~ [cast(ubyte)('h' ^ 1), cast(ubyte)('i' ^ 2)];
-    c.send(cast(char[])frame);
+/// Send frames on a fresh WebSocket of server p, expect a close with code, then the end.
+void expectClose(ushort p, const(ubyte)[] frames, int code, string what)
+{
+    Client c = Client.open(p);
+    scope(exit) c.close();
+    check(wsOpen(c, "/echo"), "upgrade failed");
+    c.send(cast(const(char)[])frames);
+    Frame f = readFrame(c);
+    check(closeCode(f) == code, text(what, ": expected close ", code, ", got ", f));
+    check(c.closed(), what ~ ": connection left open");
+}
 
-    while (c.buf.length < 2)
-        if (c.fill() == false)
-            break;
-    size_t len = c.buf.length >= 2 ? c.buf[1] : 0;
-    while (c.buf.length < 2 + len)
-        if (c.fill() == false)
-            break;
-    check(c.buf.length >= 2 && c.buf[0] == 0x81, "expected an unmasked text frame");
-    check(c.buf.length >= 2 + len && cast(char[])c.buf[2 .. 2 + len] == "room1:hi",
-        text("unexpected echo ", cast(char[])c.buf));
+void testWebSocketLimits()
+{
+    writeln("test: websocket limits");
+    HTTPServer server = new HTTPServer()
+        .maxConnections(1)
+        .maxWebSocketMessage(16)
+        .webSocketTimeout(2)
+        .websocket("/echo", (WebSocketConnection ws)
+        {
+            while (true)
+            {
+                WebSocketMessage msg = ws.receive();
+                if (msg.opcode == WebSocketOpcode.close)
+                    return;
+                ws.sendBinary(msg.data);
+            }
+        });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+    ushort p = server.port;
+    const(ubyte)[] bytes(string s) { return cast(const(ubyte)[])s; }
+
+    {
+        // Fragments with a ping in between, at the size limit
+        Client c = Client.open(p);
+        scope(exit) c.close();
+        check(wsOpen(c, "/echo"), "upgrade failed");
+        c.send(cast(char[])(wsFrame(0x01, bytes("0123456")) ~ wsFrame(0x89, bytes("p")) ~
+            wsFrame(0x80, bytes("789abcdef"))));
+        Frame pong = readFrame(c);
+        check(pong.first == 0x8A && pong.payload == "p", text("expected pong, got ", pong));
+        Frame echo = readFrame(c);
+        check(echo.first == 0x82 && echo.payload == "0123456789abcdef", text("bad echo ", echo));
+        c.send(cast(char[])wsFrame(0x88, [0x03, 0xE8]));
+        check(closeCode(readFrame(c)) == 1000, "close not echoed");
+    }
+
+    expectClose(p, wsFrame(0x82, new ubyte[](17)), 1009, "frame over the limit");
+    expectClose(p, wsFrame(0x02, new ubyte[](10)) ~ wsFrame(0x80, new ubyte[](7)), 1009,
+        "fragments over the limit");
+    // Claims 2^62 bytes, which must not be allocated
+    expectClose(p, [0x82, 0xFF, 0x40, 0, 0, 0, 0, 0, 0, 0], 1009, "huge length");
+    expectClose(p, wsFrame(0x81, bytes("hi"), false), 1002, "unmasked frame");
+    expectClose(p, wsFrame(0xC1, bytes("hi")), 1002, "reserved bit");
+    expectClose(p, wsFrame(0x83, bytes("hi")), 1002, "unknown opcode");
+    expectClose(p, wsFrame(0x09, bytes("hi")), 1002, "fragmented ping");
+    expectClose(p, wsFrame(0x80, bytes("hi")), 1002, "stray continuation");
+    expectClose(p, wsFrame(0x01, bytes("a")) ~ wsFrame(0x81, bytes("b")), 1002, "interleaved messages");
+    expectClose(p, wsFrame(0x81, [0xC3, 0x28]), 1007, "invalid UTF-8");
+
+    {
+        // Silent peer: pinged at half the timeout, dropped at the timeout
+        Client c = Client.open(p);
+        scope(exit) c.close();
+        check(wsOpen(c, "/echo"), "upgrade failed");
+        MonoTime start = MonoTime.currTime;
+        Frame ping = readFrame(c);
+        check(ping.first == 0x89, text("expected ping, got ", ping));
+        check(c.closedSilently(), "silent peer not dropped");
+        Duration took = MonoTime.currTime - start;
+        check(took >= dur!"msecs"(1800) && took < dur!"msecs"(2800), text("dropped after ", took));
+    }
+
+    {
+        // An open WebSocket holds the only connection slot
+        Client ws = Client.open(p);
+        scope(exit) ws.close();
+        check(wsOpen(ws, "/echo"), "upgrade failed");
+
+        Client other = Client.open(p);
+        scope(exit) other.close();
+        other.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(400));
+        other.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        check(other.fill() == false, "served past the limit while a WebSocket is open");
+
+        ws.send(cast(char[])wsFrame(0x88, [0x03, 0xE8]));
+        check(closeCode(readFrame(ws)) == 1000, "close not echoed");
+        other.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(3));
+        check(other.read().status == 404, "slot not released once the WebSocket closed");
+    }
 }
 
 /// Streams whose done callback ran
@@ -754,6 +899,7 @@ void main()
     testMaxConnections();
     testStreaming();
     testWebSocket();
+    testWebSocketLimits();
 
     writeln();
     if (failures > 0)

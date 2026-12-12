@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Fuzz the request parser and the server, see tests/fuzz.d.
+# Fuzz the request parser, the server and WebSocket frames, see tests/fuzz.d.
 #
-#   tests/fuzz.sh zzuf [parse|serve] [runs]  mutate the seeds with zzuf
-#   tests/fuzz.sh libfuzzer [seconds]        coverage guided, parser only, ldc2
+#   tests/fuzz.sh zzuf [parse|serve|ws] [runs]  mutate the seeds with zzuf
+#   tests/fuzz.sh libfuzzer [seconds]           coverage guided, parser only, ldc2
 #
 # Work files and crashes land in .fuzz/. DC picks the compiler (ldc2 or dmd).
 set -euo pipefail
@@ -21,8 +21,9 @@ zzuf)
     failed=0
     for seed in .fuzz/corpus/*; do
         echo "== $seed"
-        if ! zzuf -q -i -x -s "0:$runs" -r 0.001:0.03 -T 10 -j "$JOBS" \
-            .fuzz/fuzz "$target" < "$seed"; then
+        # Seed as a file argument, stdin would reach the first run only
+        if ! zzuf -q -x -I "^\.fuzz/corpus/" -s "0:$runs" -r 0.001:0.03 -T 10 -j "$JOBS" \
+            .fuzz/fuzz "$target" "$seed"; then
             failed=1
         fi
     done

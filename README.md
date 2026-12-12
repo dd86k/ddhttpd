@@ -71,12 +71,12 @@ TLS as well.
 ## Tests
 
 ```bash
-dub test                          # unit tests, including the HTTP parser
-dub run ddhttpd:test-integration  # end to end through libcurl
-dub run ddhttpd:test-protocol     # raw socket protocol and edge cases
-dub run ddhttpd:test-tls          # HTTPS and WSS, needs OpenSSL
-tests/fuzz.sh zzuf [parse|serve]  # mutation fuzzing with zzuf
-tests/fuzz.sh libfuzzer [seconds] # coverage guided parser fuzzing, ldc2
+dub test                             # unit tests, including the HTTP parser
+dub run ddhttpd:test-integration     # end to end through libcurl
+dub run ddhttpd:test-protocol        # raw socket protocol and edge cases
+dub run ddhttpd:test-tls             # HTTPS and WSS, needs OpenSSL
+tests/fuzz.sh zzuf [parse|serve|ws]  # mutation fuzzing with zzuf
+tests/fuzz.sh libfuzzer [seconds]    # coverage guided parser fuzzing, ldc2
 ```
 
 ## License

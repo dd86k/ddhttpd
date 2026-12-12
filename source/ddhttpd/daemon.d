@@ -52,6 +52,10 @@ struct LoopConfig
     Duration timeout = 30.seconds;
     /// Most connections open at once across all loops
     uint maxConnections = 1024;
+    /// Largest WebSocket message accepted, 0 for no limit
+    size_t maxWebSocketMessage = 1 << 20;
+    /// WebSocket silence before the peer is dropped, pinged halfway, zero for never
+    Duration webSocketTimeout = 60.seconds;
     /// Report failures to stderr
     bool debugLog;
     /// Run the route for a request.
@@ -218,7 +222,9 @@ private:
         foreach (Connection c; conns)
         {
             c.checkTimeout(now);
-            if (c.phase == Phase.closed || c.phase == Phase.detached)
+            if (c.phase == Phase.detached)
+                continue; // the upgrade handler holds its slot now
+            if (c.phase == Phase.closed)
             {
                 atomicOp!"-="(config.connections, 1);
                 continue;
@@ -234,6 +240,8 @@ private:
     {
         foreach (Connection c; conns)
         {
+            if (c.phase == Phase.detached)
+                continue;
             c.close();
             atomicOp!"-="(config.connections, 1);
         }
@@ -249,7 +257,7 @@ enum Phase : ubyte
     write,    /// Sending a response
     linger,   /// Write side shut, draining input before closing
     closed,   /// Socket closed
-    detached, /// Socket handed off after a protocol upgrade
+    detached, /// Socket and connection slot handed off after a protocol upgrade
 }
 
 /// One client connection.
@@ -354,6 +362,7 @@ final class Connection
 
     /// Queue a "101 Switching Protocols" response, then hand the transport and
     /// any bytes already received past the request to onUpgrade once it is sent.
+    /// onUpgrade takes over the connection's count in LoopConfig.connections.
     void upgrade(const(ResponseHeader)[] headers, void delegate(Transport, ubyte[]) onUpgrade_)
     {
         startResponse(101, null, headers);

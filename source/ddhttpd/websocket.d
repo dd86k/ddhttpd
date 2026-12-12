@@ -1,9 +1,10 @@
 module ddhttpd.websocket;
 
-import core.atomic : atomicLoad, atomicStore;
+import core.atomic : atomicLoad, atomicOp, cas;
 import core.thread.osthread : Thread;
+import core.time : Duration;
 import core.sync.mutex : Mutex;
-import ddhttpd.net : POLLIN, POLLOUT, waitSocket;
+import ddhttpd.net : POLLIN, POLLOUT, WaitResult, waitSocket;
 import ddhttpd.transport;
 
 /// WebSocket frame opcodes per RFC 6455.
@@ -17,6 +18,19 @@ enum WebSocketOpcode : ubyte
     pong         = 0xA,
 }
 
+/// Common close frame status codes per RFC 6455 section 7.4.1.
+enum WebSocketCloseCode : ushort
+{
+    normal          = 1000,
+    goingAway       = 1001,
+    protocolError   = 1002,
+    unsupportedData = 1003,
+    invalidPayload  = 1007,
+    policyViolation = 1008,
+    messageTooBig   = 1009,
+    internalError   = 1011,
+}
+
 /// A received WebSocket message, assembled from one or more frames.
 struct WebSocketMessage
 {
@@ -28,7 +42,9 @@ struct WebSocketMessage
 }
 
 /// A live WebSocket connection passed to a registered handler.
-/// Pings are answered automatically; pongs are silently dropped.
+///
+/// Pings are answered automatically, pongs are dropped. A peer breaking the
+/// protocol or the message size limit gets a close frame, and receive() throws.
 struct WebSocketConnection
 {
     /// Send a text message.
@@ -50,10 +66,10 @@ struct WebSocketConnection
     }
 
     /// Send a close frame and mark the connection closed on this side.
-    void close(ushort code = 1000, string reason = "")
+    void close(ushort code = WebSocketCloseCode.normal, string reason = "")
     {
-        if (atomicLoad(closed)) return;
-        atomicStore(closed, true);
+        if (cas(&closed, false, true) == false)
+            return;
 
         ubyte[125] buf = void; // control frames are capped at 125 bytes
         buf[0] = cast(ubyte)(code >> 8);
@@ -65,14 +81,16 @@ struct WebSocketConnection
 
     /// Block until the next application message arrives.
     /// Returns text, binary, or close frames. Handles pings internally.
+    /// Throws once the peer is gone, idle past the timeout, or misbehaving.
     WebSocketMessage receive()
     {
-        ubyte[]         frag_payload;
-        WebSocketOpcode frag_opcode;
+        ubyte[]         fragments;
+        WebSocketOpcode fragmentOpcode;
+        bool            fragmented;
 
         while (true)
         {
-            WSFrame f = recv_frame();
+            WSFrame f = recv_frame(fragments.length);
 
             switch (f.opcode)
             {
@@ -84,24 +102,29 @@ struct WebSocketConnection
                     continue;
 
                 case WebSocketOpcode.close:
-                    if (!atomicLoad(closed))
-                    {
-                        atomicStore(closed, true);
-                        send_frame(WebSocketOpcode.close, f.payload);
-                    }
+                    if (f.payload.length == 1)
+                        fail(WebSocketCloseCode.protocolError, "close frame with a partial code");
+                    // Echo the status code only, the reason is not ours to repeat
+                    if (cas(&closed, false, true))
+                        send_frame(WebSocketOpcode.close, f.payload[0 .. f.payload.length < 2 ? $ : 2]);
                     return WebSocketMessage(WebSocketOpcode.close, f.payload);
 
                 case WebSocketOpcode.continuation:
-                    frag_payload ~= f.payload;
+                    if (fragmented == false)
+                        fail(WebSocketCloseCode.protocolError, "continuation outside a message");
+                    fragments ~= f.payload;
                     if (f.fin)
-                        return WebSocketMessage(frag_opcode, frag_payload);
+                        return complete(fragmentOpcode, fragments);
                     continue;
 
-                default: // text or binary
+                default: // text or binary, recv_frame refuses other opcodes
+                    if (fragmented)
+                        fail(WebSocketCloseCode.protocolError, "new message inside a fragmented one");
                     if (f.fin)
-                        return WebSocketMessage(f.opcode, f.payload);
-                    frag_opcode  = f.opcode;
-                    frag_payload = f.payload;
+                        return complete(f.opcode, f.payload);
+                    fragmented     = true;
+                    fragmentOpcode = f.opcode;
+                    fragments      = f.payload;
                     continue;
             }
         }
@@ -114,10 +137,14 @@ struct WebSocketConnection
     string[string] params;
 
 package(ddhttpd):
-    this(Transport io_, ubyte[] extra)
+    /// Wrap io, with extra as input already received, messages capped at
+    /// maxMessage bytes (0 for no cap) and idle peers dropped after timeout.
+    this(Transport io_, ubyte[] extra, size_t maxMessage_, Duration timeout_)
     {
         io = io_;
         pending = extra;
+        maxMessage = maxMessage_;
+        timeout = timeout_;
         sendLock = new Mutex;
         version (DDHTTPD_OpenSSL)
             if (io.tls)
@@ -128,6 +155,10 @@ private:
     Transport   io;
     ubyte[]     pending; // received past the upgrade request
     shared bool closed;
+    /// Largest message accepted in bytes, 0 for no limit
+    size_t      maxMessage;
+    /// Silence before the peer is dropped, pinged halfway, zero for never
+    Duration    timeout;
     /// Keeps frames sent from several threads whole
     Mutex       sendLock;
     /// Serializes TLS session calls, null without TLS. Taken after sendLock.
@@ -140,6 +171,7 @@ private:
         ubyte[]         payload;
     }
 
+    /// Send one unfragmented frame.
     void send_frame(WebSocketOpcode opcode, const(ubyte)[] payload)
     {
         ubyte[10] hdr = void;
@@ -176,40 +208,86 @@ private:
         flush_all();
     }
 
-    WSFrame recv_frame()
+    /// Read one frame, buffered being the size of the message so far.
+    WSFrame recv_frame(size_t buffered)
     {
         ubyte[2] hdr;
-        recv_exact(hdr[]);
+        recv_exact(hdr);
 
-        bool            fin    = (hdr[0] & 0x80) != 0;
-        WebSocketOpcode opcode = cast(WebSocketOpcode)(hdr[0] & 0x0F);
-        bool            masked = (hdr[1] & 0x80) != 0;
-        ulong           plen   = hdr[1] & 0x7F;
+        bool  fin  = (hdr[0] & 0x80) != 0;
+        ubyte code = hdr[0] & 0x0F;
+        ulong plen = hdr[1] & 0x7F;
+
+        if (hdr[0] & 0x70)
+            fail(WebSocketCloseCode.protocolError, "reserved bits set");
+        if ((hdr[1] & 0x80) == 0)
+            fail(WebSocketCloseCode.protocolError, "unmasked client frame");
+
+        bool control;
+        switch (code)
+        {
+            case WebSocketOpcode.continuation, WebSocketOpcode.text, WebSocketOpcode.binary:
+                break;
+            case WebSocketOpcode.close, WebSocketOpcode.ping, WebSocketOpcode.pong:
+                if (fin == false || plen > 125)
+                    fail(WebSocketCloseCode.protocolError, "fragmented or long control frame");
+                control = true;
+                break;
+            default:
+                fail(WebSocketCloseCode.protocolError, "unknown opcode");
+        }
 
         if (plen == 126)
         {
             ubyte[2] ext;
-            recv_exact(ext[]);
+            recv_exact(ext);
             plen = (cast(ulong)ext[0] << 8) | ext[1];
         }
         else if (plen == 127)
         {
             ubyte[8] ext;
-            recv_exact(ext[]);
+            recv_exact(ext);
             plen = 0;
-            foreach (b; ext) plen = (plen << 8) | b;
+            foreach (ubyte b; ext) plen = (plen << 8) | b;
         }
 
-        ubyte[4] mask = void;
-        if (masked) recv_exact(mask[]);
+        // Before allocating, the length is the peer's word
+        if (plen > size_t.max ||
+            (control == false && maxMessage && plen > maxMessage - buffered))
+            fail(WebSocketCloseCode.messageTooBig, "message too big");
+
+        ubyte[4] mask;
+        recv_exact(mask);
 
         ubyte[] payload = new ubyte[](cast(size_t)plen);
         recv_exact(payload);
+        foreach (size_t i, ref ubyte b; payload) b ^= mask[i & 3];
 
-        if (masked)
-            foreach (i, ref b; payload) b ^= mask[i & 3];
+        return WSFrame(fin, cast(WebSocketOpcode)code, payload);
+    }
 
-        return WSFrame(fin, opcode, payload);
+    /// Message of opcode carrying data, once text is known to be UTF-8.
+    WebSocketMessage complete(WebSocketOpcode opcode, ubyte[] data)
+    {
+        import std.utf : UTFException, validate;
+
+        if (opcode == WebSocketOpcode.text)
+        {
+            try
+                validate(cast(const(char)[])data);
+            catch (UTFException)
+                fail(WebSocketCloseCode.invalidPayload, "text is not UTF-8");
+        }
+        return WebSocketMessage(opcode, data);
+    }
+
+    /// Close with code, if not closed already, and throw with why.
+    void fail(ushort code, string why)
+    {
+        try
+            close(code);
+        catch (Exception) {}
+        throw new Exception("WebSocket: " ~ why);
     }
 
     /// Fill buf from pending bytes, then from the socket.
@@ -282,15 +360,28 @@ private:
     }
 
     /// Block until the socket is readable, or writable when write is set, and
-    /// push out queued TLS output meanwhile. False on failure.
+    /// push out queued TLS output meanwhile. False on failure or timeout.
     bool await(bool write)
+    {
+        WaitResult r = wait(write, write ? timeout : timeout / 2);
+        if (r == WaitResult.timedOut && write == false && atomicLoad(closed) == false)
+        {
+            // A live peer answers, which counts as input
+            send_frame(WebSocketOpcode.ping, null);
+            r = wait(false, timeout - timeout / 2);
+        }
+        if (r != WaitResult.ready)
+            return false;
+        return guarded(() => io.flushQueued()) != IO_FAILED;
+    }
+
+    /// Wait for the socket to be ready, for at most limit unless zero.
+    WaitResult wait(bool write, Duration limit)
     {
         short events = write ? POLLOUT : POLLIN;
         if (guarded(() => io.wantsWrite() ? 1 : 0))
             events |= POLLOUT;
-        if (waitSocket(io.sock, events) == false)
-            return false;
-        return guarded(() => io.flushQueued()) != IO_FAILED;
+        return waitSocket(io.sock, events, limit);
     }
 }
 
@@ -304,21 +395,21 @@ package(ddhttpd) string ws_compute_accept(const(char)[] key)
     return Base64.encode(hash);
 }
 
-/// Run handler on a thread of its own for the upgraded connection io, which
-/// the thread closes when done. extra holds bytes received past the upgrade request.
-package(ddhttpd) void ws_start(Transport io, ubyte[] extra,
-    void delegate(WebSocketConnection) handler, string[string] params)
+/// Run handler on a thread of its own for conn, then close its socket and
+/// release slot, a connection count it holds.
+package(ddhttpd) void ws_start(WebSocketConnection conn, shared(uint) *slot,
+    void delegate(WebSocketConnection) handler)
 {
     // Called from the event loop thread, so it must not block
     Thread t = new Thread({
-        scope(exit) io.close();
+        scope(exit)
+        {
+            conn.io.close();
+            atomicOp!"-="(*slot, 1);
+        }
 
         try
-        {
-            WebSocketConnection conn = WebSocketConnection(io, extra);
-            conn.params = params;
             handler(conn);
-        }
         catch (Exception) {}
     });
     t.isDaemon = true;
@@ -326,7 +417,10 @@ package(ddhttpd) void ws_start(Transport io, ubyte[] extra,
     try
         t.start();
     catch (Exception)
-        io.close();
+    {
+        conn.io.close();
+        atomicOp!"-="(*slot, 1);
+    }
 }
 
 unittest

@@ -1,6 +1,8 @@
 /// Portable wrappers over the few socket calls the server makes.
 module ddhttpd.net;
 
+import core.time : Duration;
+
 package(ddhttpd):
 
 version (Windows)
@@ -166,18 +168,38 @@ bool setupClientSocket(socket_t s)
     return true;
 }
 
-/// Block until s reports one of the poll events. False on failure.
-bool waitSocket(socket_t s, short events)
+/// Outcome of waitSocket.
+enum WaitResult : ubyte
 {
+    ready,
+    timedOut,
+    failed,
+}
+
+/// Block until s reports one of the poll events, for at most timeout when it
+/// is above zero.
+WaitResult waitSocket(socket_t s, short events, Duration timeout = Duration.zero)
+{
+    import core.time : MonoTime;
+
+    MonoTime deadline = MonoTime.currTime + timeout;
     pollfd pfd;
     pfd.fd = s;
     pfd.events = events;
     while (true)
     {
-        int r = pollSockets((&pfd)[0 .. 1], -1);
-        if (r >= 0)
-            return true;
+        int msecs = -1;
+        if (timeout > Duration.zero)
+        {
+            long left = (deadline - MonoTime.currTime).total!"msecs";
+            msecs = left <= 0 ? 0 : left > int.max ? int.max : cast(int)left;
+        }
+        int r = pollSockets((&pfd)[0 .. 1], msecs);
+        if (r > 0)
+            return WaitResult.ready;
+        if (r == 0)
+            return WaitResult.timedOut;
         if (interrupted(lastError()) == false)
-            return false;
+            return WaitResult.failed;
     }
 }

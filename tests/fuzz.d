@@ -1,9 +1,10 @@
-/// Fuzz targets for the request parser and the live server, see tests/fuzz.sh.
+/// Fuzz targets for the request parser, the live server and WebSocket frames, see tests/fuzz.sh.
 ///
 /// NOTE: Declared in the ddhttpd package to reach the package(ddhttpd) parser.
 module ddhttpd.fuzz;
 
 import core.time : dur;
+static import std.file;
 import std.conv : text;
 import std.socket;
 import std.stdio;
@@ -25,7 +26,8 @@ version (LibFuzzer)
 }
 else
 {
-    /// Run a target on stdin ("parse" or "serve"), or write seeds with "seeds DIR".
+    /// Run a target ("parse", "serve" or "ws") on a file or stdin, or write
+    /// seeds with "seeds DIR".
     int main(string[] args)
     {
         string mode = args.length > 1 ? args[1] : "parse";
@@ -35,9 +37,13 @@ else
             return 0;
         }
 
+        // zzuf mutates a file anew for each run, stdin only for the first one
         ubyte[] data;
-        foreach (ubyte[] chunk; stdin.byChunk(4096))
-            data ~= chunk;
+        if (args.length > 2)
+            data = cast(ubyte[])std.file.read(args[2]);
+        else
+            foreach (ubyte[] chunk; stdin.byChunk(4096))
+                data ~= chunk;
 
         switch (mode)
         {
@@ -47,8 +53,11 @@ else
         case "serve":
             serveTarget(data);
             return 0;
+        case "ws":
+            webSocketTarget(data);
+            return 0;
         default:
-            stderr.writeln("usage: fuzz [parse|serve|seeds DIR] < input");
+            stderr.writeln("usage: fuzz [parse|serve|ws] [FILE], or fuzz seeds DIR");
             return 2;
         }
     }
@@ -212,6 +221,56 @@ void serveTarget(const(ubyte)[] data)
         text("server stopped answering: ", cast(const(char)[])reply));
 }
 
+/// Feed data to a WebSocket as frames from the peer, then check each message received.
+void webSocketTarget(const(ubyte)[] data)
+{
+    import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
+    import core.sys.posix.sys.socket : AF_UNIX, SHUT_WR, SOCK_STREAM, shutdown, socketpair;
+    import core.sys.posix.unistd : close;
+    import core.time : seconds;
+    import std.utf : validate;
+    import ddhttpd.transport : Transport;
+
+    enum size_t LIMIT = 256;
+
+    int[2] pair;
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair failed");
+    // The peer sends nothing past data, and its buffer takes all replies
+    shutdown(pair[1], SHUT_WR);
+    scope(exit) close(pair[1]);
+    fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK);
+
+    Transport io;
+    io.sock = pair[0];
+    scope(exit) io.close();
+    WebSocketConnection ws = WebSocketConnection(io, data.dup, LIMIT, 1.seconds);
+
+    while (true)
+    {
+        WebSocketMessage msg;
+        try
+            msg = ws.receive();
+        catch (Exception)
+            return;
+
+        switch (msg.opcode)
+        {
+        case WebSocketOpcode.text:
+            validate(msg.text);
+            goto case;
+        case WebSocketOpcode.binary:
+            check(msg.data.length <= LIMIT, text("message of ", msg.data.length, " past the limit"));
+            break;
+        case WebSocketOpcode.close:
+            check(msg.data.length <= 125 && msg.data.length != 1, "bad close payload");
+            check(ws.isClosed, "close not answered");
+            return;
+        default:
+            check(false, text("unexpected opcode ", msg.opcode));
+        }
+    }
+}
+
 /// Reply 200 with a copy of text.
 void answer(ref HTTPRequest req, const(char)[] text_)
 {
@@ -275,7 +334,7 @@ ubyte[] drain(Socket s)
     }
 }
 
-/// Starting inputs for both targets.
+/// Starting inputs for every target.
 immutable string[] SEEDS = [
     "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
     "GET /q?a=1&b=%41+c HTTP/1.1\r\nHost: x\r\nUser-Agent: fuzz\r\nAccept: */*\r\n\r\n",
@@ -293,6 +352,12 @@ immutable string[] SEEDS = [
     "\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nX-A:  padded \t\r\nX-B:\r\n\r\n",
     "GET /s HTTP/1.1\r\nHost: x\r\n\r\nGET /s HTTP/1.0\r\n\r\n",
     "a\r\n0123456789\r\n0\r\n\r\n",
+    // WebSocket frames, masked with 01 02 03 04: text, fragments around a ping, close
+    "\x81\x82\x01\x02\x03\x04\x69\x6b",
+    "\x01\x82\x01\x02\x03\x04\x69\x6b\x89\x81\x01\x02\x03\x04\x71" ~
+        "\x80\x81\x01\x02\x03\x04\x22",
+    "\x82\xfe\x00\x7c\x01\x02\x03\x04" ~ "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" ~
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\x88\x82\x01\x02\x03\x04\x02\xea",
 ];
 
 /// Write SEEDS into dir, one file each.

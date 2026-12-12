@@ -440,12 +440,31 @@ class HTTPServer
     }
 
     /// Set how many connections may be open at once, over all threads. Further
-    /// clients wait in the listen backlog. Default is 1024.
+    /// clients wait in the listen backlog. A WebSocket counts until its handler
+    /// returns. Default is 1024.
     typeof(this) maxConnections(uint count)
     {
         if (count == 0)
             throw new Exception("Need at least one connection");
         state.config.maxConnections = count;
+        return this;
+    }
+
+    /// Set the largest WebSocket message accepted in bytes, fragments added up.
+    /// Peers going past it get closed with 1009. 0 means unlimited. Default is 1 MiB.
+    typeof(this) maxWebSocketMessage(size_t size)
+    {
+        state.config.maxWebSocketMessage = size;
+        return this;
+    }
+
+    /// Set how long a WebSocket peer may stay silent, in seconds. A ping goes
+    /// out halfway, and receive() throws if nothing came back. 0 means never.
+    /// Default is 60.
+    typeof(this) webSocketTimeout(uint seconds)
+    {
+        import core.time : dur;
+        state.config.webSocketTimeout = dur!"seconds"(seconds);
         return this;
     }
 
@@ -784,7 +803,7 @@ private:
                     foreach (ref WSRoute wsroute; state.ws_routes)
                     {
                         if (wsroute.pattern.match(req.path, req.params))
-                            return ws_handle_upgrade(req, wsroute.handler);
+                            return ws_handle_upgrade(req, &state.config, wsroute.handler);
                     }
                 }
             }
@@ -922,8 +941,10 @@ string methodString(const(char)[] method)
     }
 }
 
-/// Answer a WebSocket upgrade request, handing the connection to handler once switched.
-void ws_handle_upgrade(ref HTTPRequest req, void delegate(WebSocketConnection) handler)
+/// Answer a WebSocket upgrade request, handing the connection to handler once
+/// switched, with the WebSocket limits of config.
+void ws_handle_upgrade(ref HTTPRequest req, LoopConfig *config,
+    void delegate(WebSocketConnection) handler)
 {
     const(char)[] key = req.connection.head.header("Sec-WebSocket-Key");
     if (key.length == 0)
@@ -939,7 +960,13 @@ void ws_handle_upgrade(ref HTTPRequest req, void delegate(WebSocketConnection) h
         ResponseHeader("Sec-WebSocket-Accept", ws_compute_accept(key)),
     ];
     req.connection.upgrade(headers[],
-        (Transport io, ubyte[] extra) { ws_start(io, extra, handler, params); });
+        (Transport io, ubyte[] extra)
+        {
+            WebSocketConnection ws = WebSocketConnection(io, extra,
+                config.maxWebSocketMessage, config.webSocketTimeout);
+            ws.params = params;
+            ws_start(ws, &config.connections, handler);
+        });
 }
 
 struct PathPattern
