@@ -814,7 +814,10 @@ private:
         {
             // Thrown after replying, the reply stands
             if (conn.responded)
+            {
+                report(&state.config, "handler threw after replying: ", ex.msg);
                 return;
+            }
 
             try
             {
@@ -840,8 +843,11 @@ private:
                         ContentType.textHtml);
                 }
             }
-            catch (Exception)
+            catch (Exception ex2)
+            {
+                report(&state.config, "error reply threw, dropping connection: ", ex2.msg);
                 conn.refused = true;
+            }
         }
     }
 

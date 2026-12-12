@@ -941,9 +941,8 @@ private:
     }
 }
 
-private:
-
 /// Print a message to stderr when config enables debug output.
+package(ddhttpd)
 void report(A...)(const(LoopConfig)* config, A args)
 {
     if (config.debugLog)
@@ -952,6 +951,8 @@ void report(A...)(const(LoopConfig)* config, A args)
         stderr.writeln("ddhttpd: ", args);
     }
 }
+
+private:
 
 /// Whether s holds a CR, LF or NUL, which would let it end the header early.
 bool unsafeHeader(const(char)[] s)
