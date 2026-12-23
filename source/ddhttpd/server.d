@@ -815,9 +815,13 @@ private:
             // Thrown after replying, the reply stands
             if (conn.responded)
             {
-                report(&state.config, "handler threw after replying: ", ex.msg);
+                reportException(&state.config, "handler threw after replying", ex);
                 return;
             }
+
+            // HTTPServerException is a deliberate reply, not a failure
+            if (cast(HTTPServerException)ex is null)
+                reportException(&state.config, "handler threw", ex);
 
             try
             {
@@ -845,7 +849,7 @@ private:
             }
             catch (Exception ex2)
             {
-                report(&state.config, "error reply threw, dropping connection: ", ex2.msg);
+                reportException(&state.config, "error reply threw, dropping connection", ex2);
                 conn.refused = true;
             }
         }
@@ -859,6 +863,12 @@ private:
 //
 
 private:
+
+/// Print what, ex's message and where it was thrown, when debug output is on.
+void reportException(const(LoopConfig)* config, string what, Exception ex)
+{
+    report(config, what, ": ", ex.msg, " (", ex.file, ":", ex.line, ")");
+}
 
 /// Resolve a numeric address or hostname into an address usable for binding.
 /// Params:
