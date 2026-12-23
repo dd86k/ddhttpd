@@ -47,8 +47,9 @@ struct LoopConfig
     /// Largest request head accepted, request line included
     size_t maxHeaderSize = 8192;
     /// Largest request body accepted, 0 for no limit
-    size_t maxUploadSize;
-    /// Idle time before a connection is dropped, zero for never
+    size_t maxUploadSize = 8 << 20;
+    /// Idle time before a connection is dropped, and longest wait for a request
+    /// head to complete, zero for never
     Duration timeout = 30.seconds;
     /// Most connections open at once across all loops
     uint maxConnections = 1024;
@@ -136,15 +137,10 @@ struct EventLoop
 
             foreach (i; 0 .. count)
                 if (short re = fds[base + i].revents)
-                    polled[i].handle(re);
+                    step(polled[i], re);
             if (waiting || buffered)
                 foreach (Connection c; conns)
-                {
-                    if (c.streamWaiting)
-                        c.advance();
-                    else if (c.inputBuffered)
-                        c.readable();
-                }
+                    step(c, 0);
 
             if (accepting && fds[0].revents)
                 acceptAll();
@@ -160,6 +156,26 @@ private:
     Connection[] polled;
     /// Accepting resumes at this time, after accept failed for lack of resources
     MonoTime acceptPause;
+
+    /// Let c react to poll events re, or without any, go on with a waiting
+    /// stream or buffered input. Drop c if it throws, so the loop survives.
+    void step(Connection c, short re)
+    {
+        try
+        {
+            if (re)
+                c.handle(re);
+            else if (c.streamWaiting)
+                c.advance();
+            else if (c.inputBuffered)
+                c.readable();
+        }
+        catch (Throwable t) // Errors too, like running out of memory
+        {
+            reportThrown(config, "connection dropped", t);
+            c.close();
+        }
+    }
 
     /// Accept every pending connection the limit allows.
     void acceptAll()
@@ -211,7 +227,16 @@ private:
                         continue;
                     }
                 }
-            conns ~= new Connection(io, config);
+            try
+                conns ~= new Connection(io, config);
+            catch (Throwable t)
+            {
+                reportThrown(config, "connection setup failed", t);
+                io.close();
+                atomicOp!"-="(config.connections, 1);
+                acceptPause = MonoTime.currTime + POLL_INTERVAL.msecs;
+                return;
+            }
         }
     }
 
@@ -377,6 +402,12 @@ private:
     LoopConfig *config;
     /// Last time anything was read or written
     MonoTime lastActive;
+    /// Start of the wait for a request, then of its head, then of its body
+    MonoTime began;
+    /// Set once the first byte of a request head arrived
+    bool headStarted;
+    /// Next time to check that the client of a waiting stream is still there
+    MonoTime peerCheck;
 
     /// Input buffer. The current request head sits at its start, so body bytes
     /// never get compacted below headEnd.
@@ -421,6 +452,14 @@ private:
     enum LINGER_TIME = 2.seconds;
     /// Most bytes asked from a stream reader at once
     enum STREAM_CHUNK = 16 * 1024;
+    /// Most bytes sent in one go before other connections get their turn
+    enum FLUSH_BUDGET = 256 * 1024;
+    /// Most reads in one go while draining input before closing
+    enum LINGER_READS = 16;
+    /// Slowest average upload tolerated past the timeout, in bytes per second
+    enum MIN_BODY_RATE = 500;
+    /// Wait between checks for a client that left a waiting stream
+    enum PEER_CHECK = 1.seconds;
     /// Room for a chunk size in hex and its CRLF
     enum CHUNK_PREFIX = size_t.sizeof * 2 + 2;
 
@@ -428,7 +467,7 @@ private:
     {
         io = io_;
         config = config_;
-        lastActive = MonoTime.currTime;
+        lastActive = began = MonoTime.currTime;
     }
 
     /// React to poll events re.
@@ -480,8 +519,9 @@ private:
     {
         if (phase == Phase.linger)
         {
-            ubyte[512] sink = void;
-            while (true)
+            ubyte[4096] sink = void;
+            // Bounded, a fast sender would hold the loop. poll reports the rest.
+            foreach (_; 0 .. LINGER_READS)
             {
                 ptrdiff_t n = recvSome(io.sock, sink);
                 if (n > 0)
@@ -491,6 +531,7 @@ private:
                 close();
                 return;
             }
+            return;
         }
 
         if (rbuf is null)
@@ -558,6 +599,11 @@ private:
         }
         if (rstart > 0)
             compact();
+        if (headStarted == false)
+        {
+            headStarted = true;
+            began = lastActive;
+        }
 
         size_t end = findHeadEnd(rbuf[0 .. rend], scanned);
         if (end == 0)
@@ -616,6 +662,7 @@ private:
         }
 
         phase = Phase.body_;
+        began = MonoTime.currTime;
         return true;
     }
 
@@ -666,7 +713,20 @@ private:
     void dispatch()
     {
         refused = false;
-        config.handler(this);
+        try
+            config.handler(this);
+        catch (Throwable t)
+        {
+            // Every Exception is answered by the handler, so this is an Error
+            reportThrown(config, "handler failed", t);
+            if (responded == false)
+                fail(500);
+            else if (phase == Phase.write)
+                closeAfter = true;
+            else // response left half built
+                close();
+            return;
+        }
         if (refused)
         {
             close();
@@ -683,9 +743,11 @@ private:
         respond(status, null, BodyMemory.persistent, null, null);
     }
 
-    /// Send what is pending. True once everything went out.
+    /// Send what is pending. True once everything went out, false when the
+    /// socket is full, the connection closed, or others should get their turn.
     bool flush()
     {
+        size_t sent;
         while (true)
         {
             const(void)[] chunk = woff < wlen
@@ -706,6 +768,8 @@ private:
                 continue;
             }
 
+            if (sent >= FLUSH_BUDGET)
+                return false;
             ptrdiff_t n = io.transmit(chunk);
             if (n < 0)
             {
@@ -714,6 +778,7 @@ private:
                 return false;
             }
             woff += n;
+            sent += n;
             lastActive = MonoTime.currTime;
         }
     }
@@ -737,9 +802,9 @@ private:
         ptrdiff_t n;
         try
             n = stream(room);
-        catch (Exception ex)
+        catch (Throwable t)
         {
-            report(config, "stream reader threw: ", ex.msg);
+            reportThrown(config, "stream reader threw", t);
             n = STREAM_ABORT;
         }
 
@@ -748,6 +813,13 @@ private:
             streamWaiting = true;
             // The server is the one idle here, not the client
             lastActive = MonoTime.currTime;
+            // Not polled meanwhile, so a client that left goes unnoticed
+            if (lastActive >= peerCheck)
+            {
+                peerCheck = lastActive + PEER_CHECK;
+                if (peerGone(io.sock))
+                    close();
+            }
             return false;
         }
         streamWaiting = false;
@@ -795,8 +867,8 @@ private:
             return;
         try
             done();
-        catch (Exception ex)
-            report(config, "stream done callback threw: ", ex.msg);
+        catch (Throwable t)
+            reportThrown(config, "stream done callback threw", t);
     }
 
     /// Move on once a response is sent: next request, upgrade, or close.
@@ -809,10 +881,16 @@ private:
             void delegate(Transport, ubyte[]) cb = onUpgrade;
             onUpgrade = null;
             ubyte[] extra = rbuf[rstart .. rend].dup;
-            Transport handed = io;
+            try
+                cb(io, extra);
+            catch (Throwable t)
+            {
+                reportThrown(config, "upgrade failed", t);
+                close();
+                return;
+            }
             io = Transport.init;
             phase = Phase.detached;
-            cb(handed, extra);
             return;
         }
 
@@ -829,21 +907,37 @@ private:
         head = RequestHead.init;
         payload = null;
         headEnd = 0;
+        headStarted = false;
+        began = MonoTime.currTime;
         responded = false;
         closeAfter = false;
         phase = Phase.head;
     }
 
-    /// Close the connection if it stayed idle too long, or lingered long enough.
+    /// Close the connection if it stayed idle or took too long, or lingered long enough.
     void checkTimeout(MonoTime now)
     {
-        if (phase == Phase.linger)
+        bool late;
+        final switch (phase)
         {
-            if (now - lastActive >= LINGER_TIME)
-                close();
+        case Phase.linger:
+            late = now - lastActive >= LINGER_TIME;
+            break;
+        case Phase.head:
+            // From a fixed point, a trickle of bytes must not extend it
+            late = config.timeout > Duration.zero && now - began >= config.timeout;
+            break;
+        case Phase.body_:
+            late = config.timeout > Duration.zero && (now - lastActive >= config.timeout ||
+                now - began >= config.timeout + (payload.length / MIN_BODY_RATE).seconds);
+            break;
+        case Phase.write:
+            late = config.timeout > Duration.zero && now - lastActive >= config.timeout;
+            break;
+        case Phase.closed, Phase.detached:
+            break;
         }
-        else if (phase != Phase.closed && phase != Phase.detached &&
-            config.timeout > Duration.zero && now - lastActive >= config.timeout)
+        if (late)
             close();
     }
 
@@ -941,15 +1035,25 @@ private:
     }
 }
 
-/// Print a message to stderr when config enables debug output.
+/// Print a message to stderr when config enables debug output. Never throws,
+/// stderr may be closed or on a full disk.
 package(ddhttpd)
 void report(A...)(const(LoopConfig)* config, A args)
 {
     if (config.debugLog)
     {
         import std.stdio : stderr;
-        stderr.writeln("ddhttpd: ", args);
+        try
+            stderr.writeln("ddhttpd: ", args);
+        catch (Exception) {}
     }
+}
+
+/// Print what, t's message and where it was thrown, when debug output is on.
+package(ddhttpd)
+void reportThrown(const(LoopConfig)* config, string what, Throwable t)
+{
+    report(config, what, ": ", t.msg, " (", t.file, ":", t.line, ")");
 }
 
 private:

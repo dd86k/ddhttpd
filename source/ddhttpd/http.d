@@ -406,6 +406,66 @@ unittest
     assert(percentDecode("", false) !is null);
 }
 
+/// Whether decoded path has a "." or ".." segment, split on slashes of either kind.
+bool hasDotSegment(const(char)[] path)
+{
+    size_t start;
+    foreach (i; 0 .. path.length + 1)
+    {
+        if (i < path.length && path[i] != '/' && path[i] != '\\')
+            continue;
+        const(char)[] segment = path[start .. i];
+        if (segment == "." || segment == "..")
+            return true;
+        start = i + 1;
+    }
+    return false;
+}
+unittest
+{
+    assert(hasDotSegment("/a/../b"));
+    assert(hasDotSegment("/a/.."));
+    assert(hasDotSegment("/./a"));
+    assert(hasDotSegment("/a/..\\b"));
+    assert(hasDotSegment("/a/...") == false);
+    assert(hasDotSegment("/.well-known/a.b..c") == false);
+    assert(hasDotSegment("") == false);
+}
+
+/// Whether key is a valid Sec-WebSocket-Key, 16 bytes in base64.
+bool isWebSocketKey(const(char)[] key)
+{
+    if (key.length != 24 || key[22 .. 24] != "==")
+        return false;
+    foreach (char c; key[0 .. 22])
+        if (isAlpha(c) == false && isDigit(c) == false && c != '+' && c != '/')
+            return false;
+    return true;
+}
+unittest
+{
+    assert(isWebSocketKey("dGhlIHNhbXBsZSBub25jZQ=="));
+    assert(isWebSocketKey("dGhlIHNhbXBsZSBub25jZQ") == false);
+    assert(isWebSocketKey("dGhlIHNhbXBsZSBub25j!Q==") == false);
+    assert(isWebSocketKey("") == false);
+}
+
+/// Whether origin names the same host and port as a Host header.
+bool sameOrigin(const(char)[] origin, const(char)[] host)
+{
+    const(char)[] authority = afterScheme(origin);
+    return authority.length && equalsIgnoreCase(authority, host);
+}
+unittest
+{
+    assert(sameOrigin("https://a.example", "A.example"));
+    assert(sameOrigin("http://localhost:8080", "localhost:8080"));
+    assert(sameOrigin("http://localhost:3000", "localhost:8080") == false);
+    assert(sameOrigin("https://a.example.evil", "a.example") == false);
+    assert(sameOrigin("null", "null") == false);
+    assert(sameOrigin("", "") == false);
+}
+
 /// Decoded value of the first query argument named key, "" for an argument
 /// without '=', or null if there is no such argument.
 string queryArgument(const(char)[] query, const(char)[] key)

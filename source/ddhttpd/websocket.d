@@ -1,10 +1,12 @@
 module ddhttpd.websocket;
 
-import core.atomic : atomicLoad, atomicOp, cas;
+import core.atomic : atomicLoad, atomicOp, atomicStore, cas;
 import core.thread.osthread : Thread;
 import core.time : Duration;
 import core.sync.mutex : Mutex;
-import ddhttpd.net : POLLIN, POLLOUT, WaitResult, waitSocket;
+import ddhttpd.daemon : LoopConfig, reportThrown;
+import ddhttpd.http : equalsIgnoreCase, HeaderField, queryArgument;
+import ddhttpd.net : BAD_SOCKET, POLLIN, POLLOUT, shutdownBoth, socket_t, WaitResult, waitSocket;
 import ddhttpd.transport;
 
 /// WebSocket frame opcodes per RFC 6455.
@@ -45,6 +47,8 @@ struct WebSocketMessage
 ///
 /// Pings are answered automatically, pongs are dropped. A peer breaking the
 /// protocol or the message size limit gets a close frame, and receive() throws.
+/// Copies share one connection. It ends when the handler returns, and sending
+/// through a copy kept past that throws.
 struct WebSocketConnection
 {
     /// Send a text message.
@@ -68,7 +72,7 @@ struct WebSocketConnection
     /// Send a close frame and mark the connection closed on this side.
     void close(ushort code = WebSocketCloseCode.normal, string reason = "")
     {
-        if (cas(&closed, false, true) == false)
+        if (cas(&link.closed, false, true) == false)
             return;
 
         ubyte[125] buf = void; // control frames are capped at 125 bytes
@@ -105,7 +109,7 @@ struct WebSocketConnection
                     if (f.payload.length == 1)
                         fail(WebSocketCloseCode.protocolError, "close frame with a partial code");
                     // Echo the status code only, the reason is not ours to repeat
-                    if (cas(&closed, false, true))
+                    if (cas(&link.closed, false, true))
                         send_frame(WebSocketOpcode.close, f.payload[0 .. f.payload.length < 2 ? $ : 2]);
                     return WebSocketMessage(WebSocketOpcode.close, f.payload);
 
@@ -131,7 +135,23 @@ struct WebSocketConnection
     }
 
     /// Whether a close frame was sent or received.
-    bool isClosed() const @property { return atomicLoad(closed); }
+    bool isClosed() const @property { return atomicLoad(link.closed); }
+
+    /// Header name of the upgrade request, or null if absent.
+    string header(const(char)[] name) const
+    {
+        foreach (ref const(HeaderField) f; link.headers)
+            if (equalsIgnoreCase(f.name, name))
+                return f.value.length ? f.value.idup : "";
+        return null;
+    }
+
+    /// Query string argument key of the upgrade request, "" when given without
+    /// a value, null when absent.
+    string query(const(char)[] key) const
+    {
+        return queryArgument(link.query, key);
+    }
 
     /// URL parameters extracted from a pattern route (e.g. /ws/:id → params["id"]).
     string[string] params;
@@ -141,28 +161,57 @@ package(ddhttpd):
     /// maxMessage bytes (0 for no cap) and idle peers dropped after timeout.
     this(Transport io_, ubyte[] extra, size_t maxMessage_, Duration timeout_)
     {
-        io = io_;
-        pending = extra;
-        maxMessage = maxMessage_;
-        timeout = timeout_;
-        sendLock = new Mutex;
-        version (DDHTTPD_OpenSSL)
-            if (io.tls)
-                tlsLock = new Mutex;
+        link = new Link;
+        link.io = io_;
+        link.pending = extra;
+        link.maxMessage = maxMessage_;
+        link.timeout = timeout_;
+        link.sendLock = new Mutex;
+        link.ioLock = new Mutex;
+    }
+
+    /// Keep headers and query of the upgrade request for the handler.
+    void setRequest(HeaderField[] headers, string query)
+    {
+        link.headers = headers;
+        link.query = query;
+    }
+
+    /// Close the socket for every copy, once the handler returned.
+    void release()
+    {
+        atomicStore(link.closed, true);
+        // Senders blocked on the socket must let go before its number is reused
+        shutdownBoth(link.io.sock);
+        link.ioLock.lock();
+        scope(exit) link.ioLock.unlock();
+        link.io.close();
     }
 
 private:
-    Transport   io;
-    ubyte[]     pending; // received past the upgrade request
-    shared bool closed;
-    /// Largest message accepted in bytes, 0 for no limit
-    size_t      maxMessage;
-    /// Silence before the peer is dropped, pinged halfway, zero for never
-    Duration    timeout;
-    /// Keeps frames sent from several threads whole
-    Mutex       sendLock;
-    /// Serializes TLS session calls, null without TLS. Taken after sendLock.
-    Mutex       tlsLock;
+    /// Payload bytes allocated ahead of what the peer actually sent
+    enum size_t PAYLOAD_STEP = 16 * 1024;
+
+    /// State behind every copy of a connection.
+    static final class Link
+    {
+        Transport   io;
+        ubyte[]     pending; // received past the upgrade request
+        shared bool closed;
+        /// Largest message accepted in bytes, 0 for no limit
+        size_t      maxMessage;
+        /// Silence before the peer is dropped, pinged halfway, zero for never
+        Duration    timeout;
+        /// Keeps frames sent from several threads whole
+        Mutex       sendLock;
+        /// Guards io, never held while waiting. Taken after sendLock.
+        Mutex       ioLock;
+        /// Headers of the upgrade request
+        HeaderField[] headers;
+        /// Query string of the upgrade request, still encoded
+        string      query;
+    }
+    Link link;
 
     private struct WSFrame
     {
@@ -200,8 +249,8 @@ private:
             hlen = 10;
         }
 
-        sendLock.lock();
-        scope(exit) sendLock.unlock();
+        link.sendLock.lock();
+        scope(exit) link.sendLock.unlock();
         send_all(hdr[0 .. hlen]);
         if (payload.length)
             send_all(payload);
@@ -253,14 +302,22 @@ private:
 
         // Before allocating, the length is the peer's word
         if (plen > size_t.max ||
-            (control == false && maxMessage && plen > maxMessage - buffered))
+            (control == false && link.maxMessage && plen > link.maxMessage - buffered))
             fail(WebSocketCloseCode.messageTooBig, "message too big");
 
         ubyte[4] mask;
         recv_exact(mask);
 
-        ubyte[] payload = new ubyte[](cast(size_t)plen);
-        recv_exact(payload);
+        // Grown as data arrives, up to twice what the peer sent so far
+        ubyte[] payload;
+        while (payload.length < plen)
+        {
+            size_t have = payload.length;
+            size_t left = cast(size_t)plen - have;
+            size_t step = have > PAYLOAD_STEP ? have : PAYLOAD_STEP;
+            payload.length = have + (left < step ? left : step);
+            recv_exact(payload[have .. $]);
+        }
         foreach (size_t i, ref ubyte b; payload) b ^= mask[i & 3];
 
         return WSFrame(fin, cast(WebSocketOpcode)code, payload);
@@ -295,17 +352,17 @@ private:
     {
         size_t off;
 
-        if (pending.length)
+        if (link.pending.length)
         {
-            size_t take = pending.length < buf.length ? pending.length : buf.length;
-            buf[0 .. take] = pending[0 .. take];
-            pending        = pending[take .. $];
+            size_t take = link.pending.length < buf.length ? link.pending.length : buf.length;
+            buf[0 .. take] = link.pending[0 .. take];
+            link.pending   = link.pending[take .. $];
             off            = take;
         }
 
         while (off < buf.length)
         {
-            ptrdiff_t n = guarded(() => io.receive(buf[off .. $]));
+            ptrdiff_t n = guarded((ref Transport io) => io.receive(buf[off .. $]));
             if (n > 0)
             {
                 off += cast(size_t)n;
@@ -323,7 +380,7 @@ private:
         size_t off;
         while (off < data.length)
         {
-            ptrdiff_t n = guarded(() => io.transmit(data[off .. $]));
+            ptrdiff_t n = guarded((ref Transport io) => io.transmit(data[off .. $]));
             if (n > 0)
             {
                 off += cast(size_t)n;
@@ -340,7 +397,7 @@ private:
     {
         while (true)
         {
-            ptrdiff_t n = guarded(() => io.flushQueued());
+            ptrdiff_t n = guarded((ref Transport io) => io.flushQueued());
             if (n == 0)
                 return;
             if (n == IO_WAIT && await(true))
@@ -349,22 +406,23 @@ private:
         }
     }
 
-    /// Run op on the transport, under tlsLock when there is one.
-    ptrdiff_t guarded(scope ptrdiff_t delegate() op)
+    /// Run op on the transport under ioLock, or return IO_FAILED once released.
+    ptrdiff_t guarded(scope ptrdiff_t delegate(ref Transport) op)
     {
-        if (tlsLock is null)
-            return op();
-        tlsLock.lock();
-        scope(exit) tlsLock.unlock();
-        return op();
+        link.ioLock.lock();
+        scope(exit) link.ioLock.unlock();
+        if (link.io.sock == BAD_SOCKET)
+            return IO_FAILED;
+        return op(link.io);
     }
 
     /// Block until the socket is readable, or writable when write is set, and
     /// push out queued TLS output meanwhile. False on failure or timeout.
     bool await(bool write)
     {
+        Duration timeout = link.timeout;
         WaitResult r = wait(write, write ? timeout : timeout / 2);
-        if (r == WaitResult.timedOut && write == false && atomicLoad(closed) == false)
+        if (r == WaitResult.timedOut && write == false && atomicLoad(link.closed) == false)
         {
             // A live peer answers, which counts as input
             send_frame(WebSocketOpcode.ping, null);
@@ -372,16 +430,24 @@ private:
         }
         if (r != WaitResult.ready)
             return false;
-        return guarded(() => io.flushQueued()) != IO_FAILED;
+        return guarded((ref Transport io) => io.flushQueued()) != IO_FAILED;
     }
 
     /// Wait for the socket to be ready, for at most limit unless zero.
     WaitResult wait(bool write, Duration limit)
     {
         short events = write ? POLLOUT : POLLIN;
-        if (guarded(() => io.wantsWrite() ? 1 : 0))
+        socket_t sock;
+        ptrdiff_t queued = guarded((ref Transport io)
+        {
+            sock = io.sock;
+            return cast(ptrdiff_t)io.wantsWrite();
+        });
+        if (queued == IO_FAILED)
+            return WaitResult.failed;
+        if (queued)
             events |= POLLOUT;
-        return waitSocket(io.sock, events, limit);
+        return waitSocket(sock, events, limit);
     }
 }
 
@@ -396,31 +462,50 @@ package(ddhttpd) string ws_compute_accept(const(char)[] key)
 }
 
 /// Run handler on a thread of its own for conn, then close its socket and
-/// release slot, a connection count it holds.
-package(ddhttpd) void ws_start(WebSocketConnection conn, shared(uint) *slot,
+/// release the slot it holds in config. Throws if no thread could be started,
+/// with the socket and slot left to the caller.
+package(ddhttpd) void ws_start(WebSocketConnection conn, LoopConfig *config,
     void delegate(WebSocketConnection) handler)
 {
     // Called from the event loop thread, so it must not block
     Thread t = new Thread({
         scope(exit)
         {
-            conn.io.close();
-            atomicOp!"-="(*slot, 1);
+            conn.release();
+            atomicOp!"-="(config.connections, 1);
         }
 
         try
             handler(conn);
-        catch (Exception) {}
+        catch (Exception) {} // the usual way out once the peer is gone
+        catch (Throwable th)
+            reportThrown(config, "WebSocket handler failed", th);
     });
     t.isDaemon = true;
 
-    try
-        t.start();
-    catch (Exception)
+    if (canStartThread() == false)
+        throw new Exception("No thread left for a WebSocket");
+    t.start();
+}
+
+/// Whether the system has room for one more thread.
+///
+/// NOTE: On POSIX, a failed Thread.start leaves a count behind in druntime that
+///       makes the program hang on exit, so try with a bare thread first.
+private bool canStartThread()
+{
+    version (Posix)
     {
-        conn.io.close();
-        atomicOp!"-="(*slot, 1);
+        import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
+
+        static extern (C) void* nothing(void*) nothrow { return null; }
+
+        pthread_t id;
+        if (pthread_create(&id, null, &nothing, null) != 0)
+            return false;
+        pthread_join(id, null);
     }
+    return true;
 }
 
 unittest

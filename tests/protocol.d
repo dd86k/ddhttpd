@@ -771,6 +771,183 @@ void testStreaming()
     }
 }
 
+void testHandlerError()
+{
+    writeln("test: Error in a handler");
+    // Contained by the connection, the only loop must go on
+    foreach (i; 0 .. 2)
+    {
+        Response r = exchange("GET /range HTTP/1.1\r\nHost: t\r\n\r\n");
+        check(r.status == 500, text("range violation: ", r));
+    }
+    check(exchange("GET / HTTP/1.1\r\nHost: t\r\n\r\n").status == 200, "server stopped after an Error");
+}
+
+void testDefaults()
+{
+    writeln("test: default upload limit, dot segments");
+    Response r = exchange("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 8388609\r\n\r\n");
+    check(r.status == 413, text("past the default upload limit: ", r));
+    foreach (string path; ["/user/..", "/user/%2e%2E", "/user/..%5cx", "/./"])
+    {
+        r = exchange("GET " ~ path ~ " HTTP/1.1\r\nHost: t\r\n\r\n");
+        check(r.status == 400, text(path, ": ", r));
+    }
+}
+
+/// Send start then piece every 100 ms to server p. Time until it closed, up to 5 seconds.
+Duration trickle(ushort p, string start, string piece)
+{
+    Client c = Client.open(p);
+    scope(exit) c.close();
+    c.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(100));
+    c.send(start);
+    MonoTime begin = MonoTime.currTime;
+    ubyte[64] tmp;
+    while (MonoTime.currTime - begin < dur!"seconds"(5))
+    {
+        c.send(piece);
+        if (c.sock.receive(tmp[]) == 0)
+            break;
+    }
+    return MonoTime.currTime - begin;
+}
+
+void testTrickle()
+{
+    writeln("test: requests sent in a trickle");
+    HTTPServer server = new HTTPServer().connectionTimeout(1);
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+    string head = "POST / HTTP/1.1\r\nHost: t\r\n";
+    Duration limit = dur!"seconds"(3);
+    check(trickle(server.port, "", "\r\n") < limit, "empty lines kept a connection open");
+    check(trickle(server.port, head, "X: y\r\n") < limit, "headers kept a connection open");
+    check(trickle(server.port, head ~ "Content-Length: 1000\r\n\r\n", "a") < limit,
+        "body kept a connection open");
+}
+
+void testLingerFlood()
+{
+    writeln("test: flood after an error response");
+    Client flood = Client.open();
+    flood.send("BAD\r\n\r\n");
+    Thread t = new Thread({
+        ubyte[] junk = new ubyte[](1 << 20);
+        while (flood.sock.send(junk) > 0) {}
+    });
+    t.start();
+    Thread.sleep(dur!"msecs"(100));
+    MonoTime begin = MonoTime.currTime;
+    check(exchange("GET / HTTP/1.1\r\nHost: t\r\n\r\n").status == 200, "no answer during the flood");
+    Duration took = MonoTime.currTime - begin;
+    check(took < dur!"msecs"(500), text("answer took ", took));
+    t.join();
+    flood.close();
+}
+
+void testStreamClientLeft()
+{
+    writeln("test: client leaving a waiting stream");
+    HTTPServer server = new HTTPServer()
+        .maxConnections(1)
+        .get("/wait", (ref HTTPRequest req)
+        {
+            req.replyStream(200, (ubyte[] buf) => STREAM_WAIT, "text/event-stream");
+        });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+
+    Client c = Client.open(server.port);
+    // Unread input must not hide the close
+    c.send("GET /wait HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\n");
+    check(c.fill(), "no stream head");
+    c.close();
+    Client other = Client.open(server.port);
+    scope(exit) other.close();
+    other.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(other.read().status == 404, "slot not released");
+}
+
+/// Status answered by server p to a WebSocket upgrade of path with these header lines.
+int upgradeStatus(ushort p, string path, string lines)
+{
+    Client c = Client.open(p);
+    scope(exit) c.close();
+    c.send("GET " ~ path ~ " HTTP/1.1\r\nHost: t:1\r\nUpgrade: websocket\r\n" ~ lines ~ "\r\n");
+    return c.read().status;
+}
+
+void testWebSocketUpgrade()
+{
+    writeln("test: websocket upgrade checks");
+    enum string CONN = "Connection: keep-alive, Upgrade\r\n";
+    enum string KEY = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    enum string VERSION = "Sec-WebSocket-Version: 13\r\n";
+    enum string GOOD = CONN ~ KEY ~ VERSION;
+
+    check(upgradeStatus(port, "/ws/a", GOOD) == 101, "plain client refused");
+    check(upgradeStatus(port, "/ws/a", GOOD ~ "Origin: http://t:1\r\n") == 101, "same origin refused");
+    check(upgradeStatus(port, "/ws/a", GOOD ~ "Origin: http://evil\r\n") == 403, "foreign origin accepted");
+    check(upgradeStatus(port, "/ws/a", GOOD ~ "Origin: null\r\n") == 403, "null origin accepted");
+    check(upgradeStatus(port, "/ws/a", CONN ~ KEY) == 426, "missing version accepted");
+    check(upgradeStatus(port, "/ws/a", KEY ~ VERSION) == 400, "missing Connection accepted");
+    check(upgradeStatus(port, "/ws/a", CONN ~ VERSION ~ "Sec-WebSocket-Key: x\r\n") == 400, "bad key accepted");
+
+    HTTPServer server = new HTTPServer()
+        .webSocketCheck((ref HTTPRequest req) => req.header("Cookie") == "id=1")
+        .websocket("/who", (WebSocketConnection ws)
+        {
+            ws.sendText(ws.header("cookie") ~ "|" ~ ws.query("a") ~ "|" ~ text(ws.header("none") is null));
+        });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+    check(upgradeStatus(server.port, "/who", GOOD) == 403, "check ignored");
+
+    Client c = Client.open(server.port);
+    scope(exit) c.close();
+    c.send("GET /who?a=b%21 HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nCookie: id=1\r\n" ~
+        "Origin: http://other\r\n" ~ GOOD ~ "\r\n");
+    check(c.read().status == 101, "accepted by check, still refused");
+    check(readFrame(c).payload == "id=1|b!|true", "request not passed to the handler");
+}
+
+/// Copy kept by the handler in testWebSocketCopy
+__gshared WebSocketConnection keptCopy;
+
+void testWebSocketCopy()
+{
+    writeln("test: websocket copy kept past the handler");
+    HTTPServer server = new HTTPServer()
+        .websocket("/echo", (WebSocketConnection ws) { keptCopy = ws; ws.receive(); });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+
+    Client c = Client.open(server.port);
+    check(wsOpen(c, "/echo"), "upgrade failed");
+    c.send(cast(char[])wsFrame(0x82, [1]));
+    check(c.closed(), "not closed");
+    c.close();
+
+    // Takes over the socket number
+    Client[4] others;
+    foreach (ref Client o; others)
+        o = Client.open(server.port);
+    Thread.sleep(dur!"msecs"(200));
+    bool threw;
+    try
+        keptCopy.sendText("secret");
+    catch (Exception)
+        threw = true;
+    check(threw && keptCopy.isClosed, "sent through a released connection");
+    foreach (ref Client o; others)
+    {
+        o.sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(50));
+        check(o.closedSilently(), "frame reached another client");
+        o.close();
+    }
+}
+
 void main()
 {
     import core.atomic : atomicOp;
@@ -847,6 +1024,11 @@ void main()
             req.redirect(302, "/");
         })
         .get("/noreply", (ref HTTPRequest req) { })
+        .get("/range", (ref HTTPRequest req)
+        {
+            ubyte b = req.payload[0];
+            req.reply(200, HTTPReply.copyBuffer([b]), "text/plain");
+        })
         .get("/throw", (ref HTTPRequest req)
         {
             throw new Exception("boom");
@@ -900,6 +1082,13 @@ void main()
     testStreaming();
     testWebSocket();
     testWebSocketLimits();
+    testWebSocketUpgrade();
+    testWebSocketCopy();
+    testHandlerError();
+    testDefaults();
+    testTrickle();
+    testLingerFlood();
+    testStreamClientLeft();
 
     writeln();
     if (failures > 0)

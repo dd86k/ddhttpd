@@ -8,7 +8,7 @@ package(ddhttpd):
 version (Windows)
 {
     import core.sys.windows.winsock2 : SOCKET, INVALID_SOCKET, WSAGetLastError,
-        WSAEWOULDBLOCK, WSAEINTR, ioctlsocket, FIONBIO, closesocket, SD_SEND,
+        WSAEWOULDBLOCK, WSAEINTR, ioctlsocket, FIONBIO, closesocket, SD_BOTH, SD_SEND,
         IPPROTO_TCP, TCP_NODELAY;
     static import core.sys.windows.winsock2;
     alias ws2 = core.sys.windows.winsock2;
@@ -132,6 +132,40 @@ void closeSocket(socket_t s)
         closesocket(s);
     else
         core.sys.posix.unistd.close(s);
+}
+
+/// Shut both directions of s, waking up any thread waiting on it.
+void shutdownBoth(socket_t s)
+{
+    version (Windows)
+        ws2.shutdown(s, SD_BOTH);
+    else
+        ws2.shutdown(s, ws2.SHUT_RDWR);
+}
+
+/// Whether the peer of s closed the connection, or its sending side.
+bool peerGone(socket_t s)
+{
+    version (linux)
+    {
+        // Also seen past unread input, unlike a peek
+        enum short POLLRDHUP = 0x2000;
+        pollfd pfd;
+        pfd.fd = s;
+        pfd.events = POLLRDHUP;
+        return pollSockets((&pfd)[0 .. 1], 0) > 0;
+    }
+    else
+    {
+        ubyte[1] b = void;
+        ptrdiff_t n = ws2.recv(s, b.ptr, 1, ws2.MSG_PEEK);
+        if (n > 0)
+            return false;
+        if (n == 0)
+            return true;
+        int e = lastError();
+        return wouldBlock(e) == false && interrupted(e) == false;
+    }
 }
 
 /// Stop sending on s, leaving it open for reading.

@@ -5,8 +5,9 @@ import core.thread.osthread : Thread;
 import std.conv : text;
 import std.socket : Address, Socket;
 import ddhttpd.daemon;
-import ddhttpd.http : equalsIgnoreCase, formatDecimal, percentDecode,
-    queryArgument, reasonPhrase;
+import ddhttpd.http : equalsIgnoreCase, formatDecimal, hasDotSegment, hasToken,
+    HeaderField, HTTPVersion, isWebSocketKey, percentDecode, queryArgument,
+    reasonPhrase, sameOrigin;
 import ddhttpd.transport : Transport;
 import ddhttpd.utils : escapeHtml;
 import ddhttpd.websocket : WebSocketConnection, ws_compute_accept, ws_start;
@@ -394,7 +395,8 @@ class HTTPServer
         return this;
     }
     
-    /// Set the maximum allowed upload body size in bytes. 0 means unlimited.
+    /// Set the maximum allowed upload body size in bytes. Bodies are held in
+    /// memory. 0 means unlimited. Default is 8 MiB.
     typeof(this) maxUploadSize(size_t limit)
     {
         state.config.maxUploadSize = limit;
@@ -415,7 +417,8 @@ class HTTPServer
     }
 
     /// Set how long a connection may stay idle before it is dropped, in
-    /// seconds. 0 means never. Default is 30.
+    /// seconds. A request head must also arrive whole within that time, and a
+    /// body past it at 500 bytes per second or more. 0 means never. Default is 30.
     typeof(this) connectionTimeout(uint seconds)
     {
         import core.time : dur;
@@ -576,6 +579,7 @@ class HTTPServer
 
     /// Register a WebSocket handler for the given path.
     /// The handler receives a WebSocketConnection and runs in its own thread.
+    /// Browsers may only connect from the same origin, see webSocketCheck.
     typeof(this) websocket(string path, void delegate(WebSocketConnection) handler)
     {
         if (!path)
@@ -588,6 +592,16 @@ class HTTPServer
         return this;
     }
     
+    /// Decide which WebSocket upgrades to accept with check, called on the event
+    /// loop thread. Returning false answers 403, unless check replied itself.
+    /// Replaces the default, which refuses an Origin header that differs from
+    /// Host, so check must look at Origin. null restores the default.
+    typeof(this) webSocketCheck(bool delegate(ref HTTPRequest) check)
+    {
+        state.ws_check = check;
+        return this;
+    }
+
     /// Get the port the server is listening on (useful when started with port 0).
     ushort port()
     {
@@ -740,7 +754,14 @@ private:
         Socket sock = new Socket(family, SocketType.STREAM, ProtocolType.TCP);
         scope(failure) sock.close();
 
-        sock.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
+        // SO_REUSEADDR on Windows lets other programs take over the port
+        version (Windows)
+        {
+            enum SO_EXCLUSIVEADDRUSE = cast(SocketOption)~4; // WinSock2.h
+            sock.setOption(SocketOptionLevel.SOCKET, SO_EXCLUSIVEADDRUSE, true);
+        }
+        else
+            sock.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
 
         if (family == AddressFamily.INET6)
             sock.setOption(SocketOptionLevel.IPV6, SocketOption.IPV6_V6ONLY,
@@ -771,13 +792,16 @@ private:
     void serve(Connection conn)
     {
         string path = percentDecode(conn.head.path, false);
+        // Would climb out of a directory in a handler serving files
+        bool bad = hasDotSegment(path);
+        // Would cut the path short for anything treating it as a C string
         foreach (char c; path)
-            if (c == 0)
-            {
-                // Would cut the path short for anything treating it as a C string
-                conn.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
-                return;
-            }
+            bad |= c == 0;
+        if (bad)
+        {
+            conn.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
+            return;
+        }
 
         HTTPRequest req = HTTPRequest(conn, methodString(conn.head.method), path);
         req.payload = conn.payload;
@@ -803,7 +827,7 @@ private:
                     foreach (ref WSRoute wsroute; state.ws_routes)
                     {
                         if (wsroute.pattern.match(req.path, req.params))
-                            return ws_handle_upgrade(req, &state.config, wsroute.handler);
+                            return ws_handle_upgrade(req, state, wsroute.handler);
                     }
                 }
             }
@@ -815,13 +839,13 @@ private:
             // Thrown after replying, the reply stands
             if (conn.responded)
             {
-                reportException(&state.config, "handler threw after replying", ex);
+                reportThrown(&state.config, "handler threw after replying", ex);
                 return;
             }
 
             // HTTPServerException is a deliberate reply, not a failure
             if (cast(HTTPServerException)ex is null)
-                reportException(&state.config, "handler threw", ex);
+                reportThrown(&state.config, "handler threw", ex);
 
             try
             {
@@ -849,7 +873,7 @@ private:
             }
             catch (Exception ex2)
             {
-                reportException(&state.config, "error reply threw, dropping connection", ex2);
+                reportThrown(&state.config, "error reply threw, dropping connection", ex2);
                 conn.refused = true;
             }
         }
@@ -863,12 +887,6 @@ private:
 //
 
 private:
-
-/// Print what, ex's message and where it was thrown, when debug output is on.
-void reportException(const(LoopConfig)* config, string what, Exception ex)
-{
-    report(config, what, ": ", ex.msg, " (", ex.file, ":", ex.line, ")");
-}
 
 /// Resolve a numeric address or hostname into an address usable for binding.
 /// Params:
@@ -920,6 +938,8 @@ struct ServerState
     Route[string][string] exact_routes;
     PathPattern[] pattern_routes;
     WSRoute[] ws_routes;
+    /// Accepts or refuses WebSocket upgrades, null for same origin only
+    bool delegate(ref HTTPRequest) ws_check;
     ErrorHandler on_error_exception;
     /// Limits and dispatch shared with the event loops
     LoopConfig config;
@@ -957,19 +977,54 @@ string methodString(const(char)[] method)
     }
 }
 
+/// Whether check, or the same origin rule without one, accepts the upgrade req.
+bool ws_allowed(ref HTTPRequest req, bool delegate(ref HTTPRequest) check)
+{
+    if (check)
+        return check(req);
+    // Browsers always send Origin, other clients rarely do
+    string origin = req.header("Origin");
+    return origin is null || sameOrigin(origin, req.header("Host"));
+}
+
 /// Answer a WebSocket upgrade request, handing the connection to handler once
-/// switched, with the WebSocket limits of config.
-void ws_handle_upgrade(ref HTTPRequest req, LoopConfig *config,
+/// switched, with the WebSocket limits and check of state.
+void ws_handle_upgrade(ref HTTPRequest req, ref ServerState state,
     void delegate(WebSocketConnection) handler)
 {
-    const(char)[] key = req.connection.head.header("Sec-WebSocket-Key");
-    if (key.length == 0)
+    Connection conn = req.connection;
+
+    if (conn.head.header("Sec-WebSocket-Version") != "13")
     {
-        req.connection.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
+        ResponseHeader[1] supported = [ ResponseHeader("Sec-WebSocket-Version", "13") ];
+        conn.respond(HTTPStatus.upgradeRequired, null, BodyMemory.persistent, null, supported[]);
         return;
     }
 
+    HeaderField[] fields; // The request head does not outlive the upgrade
+    bool wanted;
+    foreach (ref const(HeaderField) f; conn.head.headers)
+    {
+        fields ~= HeaderField(f.name.idup, f.value.idup);
+        wanted |= equalsIgnoreCase(f.name, "Connection") && hasToken(f.value, "upgrade");
+    }
+
+    const(char)[] key = conn.head.header("Sec-WebSocket-Key");
+    if (wanted == false || conn.head.version_ != HTTPVersion.http11 || isWebSocketKey(key) == false)
+    {
+        conn.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
+        return;
+    }
+
+    bool allowed = ws_allowed(req, state.ws_check);
+    if (conn.responded || conn.refused)
+        return;
+    if (allowed == false)
+        throw new HTTPServerException(HTTPStatus.forbidden);
+
+    LoopConfig *config = &state.config;
     string[string] params = req.params;
+    string query = conn.head.query.idup;
     ResponseHeader[3] headers = [
         ResponseHeader("Upgrade", "websocket"),
         ResponseHeader("Connection", "Upgrade"),
@@ -981,7 +1036,8 @@ void ws_handle_upgrade(ref HTTPRequest req, LoopConfig *config,
             WebSocketConnection ws = WebSocketConnection(io, extra,
                 config.maxWebSocketMessage, config.webSocketTimeout);
             ws.params = params;
-            ws_start(ws, &config.connections, handler);
+            ws.setRequest(fields, query);
+            ws_start(ws, config, handler);
         });
 }
 

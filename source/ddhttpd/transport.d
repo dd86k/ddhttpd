@@ -186,6 +186,7 @@ struct TlsSession
     ptrdiff_t receive(socket_t s, ubyte[] buf)
     {
         size_t got;
+        int reads;
         moreInput = false;
         while (got < buf.length)
         {
@@ -207,6 +208,13 @@ struct TlsSession
             // Handshake messages and tickets wait in wbio
             if (flushOut(s) == IO_FAILED)
                 return IO_FAILED;
+            // A peer asking for replies it never reads
+            if (BIO_ctrl_pending(wbio) > MAX_QUEUED)
+                return IO_FAILED;
+            // Records without data, like key updates, could go on forever.
+            // rbio is empty here, so poll still reports what is left.
+            if (reads++ == MAX_READS)
+                return got ? got : IO_WAIT;
 
             ubyte[RECORD] raw = void;
             ptrdiff_t r = recvSome(s, raw[]);
@@ -294,6 +302,10 @@ struct TlsSession
 private:
     /// Largest TLS record payload
     enum RECORD = 16 * 1024;
+    /// Most socket reads in one receive
+    enum MAX_READS = 2;
+    /// Most encrypted output left waiting in wbio while reading
+    enum MAX_QUEUED = 64 * 1024;
 
     SSL *ssl;
     BIO *rbio, wbio;

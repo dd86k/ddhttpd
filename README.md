@@ -15,7 +15,7 @@ Features:
 - Exact and pattern routes (`/user/:id`)
 - WebSockets
 - Optional thread pool sharing one listening socket
-- Limits: upload size, header size, idle timeout, connection count
+- Limits: upload size (8 MiB by default), header size, idle and slow clients, connection count
 
 ## Example
 
@@ -51,6 +51,23 @@ server.get("/count", (ref HTTPRequest req)
     }, ContentType.textPlain);
 });
 ```
+
+## WebSockets
+
+Browsers may only connect from the same origin. Replace that rule with
+`webSocketCheck`, for a list of origins or a session cookie, or when a proxy
+rewrites `Host`.
+
+```d
+server.webSocketCheck((ref HTTPRequest req) =>
+        req.header("Origin") == "https://app.example")
+    .websocket("/chat/:room", (WebSocketConnection ws)
+    {
+        ws.sendText("welcome to " ~ ws.params["room"]);
+    });
+```
+
+Handlers can read the upgrade request through `ws.header` and `ws.query`.
 
 ## HTTPS
 

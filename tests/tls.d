@@ -1,9 +1,10 @@
 /// HTTPS tests: a small OpenSSL client for edge cases, and libcurl.
 module tests.tls;
 
+import core.atomic : atomicLoad, atomicStore;
 import core.stdc.errno : errno, EINTR;
 import core.thread : Thread;
-import core.time : dur, MonoTime;
+import core.time : dur, Duration, MonoTime;
 import std.conv : parse, text, to;
 import std.socket;
 import std.stdio;
@@ -38,11 +39,14 @@ extern (C) nothrow @nogc
     int SSL_read(SSL* ssl, void* buf, int num);
     int SSL_write(SSL* ssl, const(void)* buf, int num);
     int SSL_get_error(const(SSL)* ssl, int ret);
+    int SSL_key_update(SSL* ssl, int type);
+    int SSL_do_handshake(SSL* ssl);
 }
 
 enum int SSL_ERROR_WANT_READ  = 2;
 enum int SSL_ERROR_WANT_WRITE = 3;
 enum int SSL_ERROR_SYSCALL    = 5;
+enum int SSL_KEY_UPDATE_REQUESTED = 1;
 
 __gshared SSL_CTX* clientContext;
 
@@ -387,6 +391,35 @@ void testBadFiles()
     check(threw, "tls() accepted missing files");
 }
 
+void testKeyUpdateFlood()
+{
+    writeln("test: key update flood");
+    Client flood = Client.open();
+    shared bool stop;
+    Thread t = new Thread({
+        MonoTime until = MonoTime.currTime + dur!"seconds"(3);
+        while (atomicLoad(stop) == false && MonoTime.currTime < until)
+        {
+            SSL_key_update(flood.ssl, SSL_KEY_UPDATE_REQUESTED);
+            int r = SSL_do_handshake(flood.ssl);
+            if (r != 1 && flood.retry(r, until) == false)
+                return;
+        }
+    });
+    t.start();
+    Thread.sleep(dur!"msecs"(200));
+    MonoTime begin = MonoTime.currTime;
+    Client c = Client.open();
+    c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(c.read().status == 200, "no answer during the flood");
+    Duration took = MonoTime.currTime - begin;
+    check(took < dur!"seconds"(1), text("answer took ", took));
+    atomicStore(stop, true);
+    c.close();
+    t.join();
+    flood.close();
+}
+
 void main()
 {
     import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
@@ -463,6 +496,7 @@ void main()
     testWebSocket();
     testPlainOnTlsPort();
     testHandshakeTimeout();
+    testKeyUpdateFlood();
     testCurl();
     testBadFiles();
 
