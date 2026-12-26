@@ -189,7 +189,8 @@ private:
                 return;
             }
 
-            socket_t s = acceptSocket(listener);
+            PeerAddress peer;
+            socket_t s = acceptSocket(listener, peer);
             if (s == BAD_SOCKET)
             {
                 atomicOp!"-="(config.connections, 1);
@@ -228,7 +229,7 @@ private:
                     }
                 }
             try
-                conns ~= new Connection(io, config);
+                conns ~= new Connection(io, peer, config);
             catch (Throwable t)
             {
                 reportThrown(config, "connection setup failed", t);
@@ -296,6 +297,8 @@ final class Connection
     bool responded;
     /// Set when the handler wants the connection dropped without an answer
     bool refused;
+    /// Address the client connected from
+    PeerAddress peer;
 
     /// Queue the response for the current request.
     void respond(int status, const(void)[] content, BodyMemory memory,
@@ -463,9 +466,10 @@ private:
     /// Room for a chunk size in hex and its CRLF
     enum CHUNK_PREFIX = size_t.sizeof * 2 + 2;
 
-    this(Transport io_, LoopConfig *config_)
+    this(Transport io_, PeerAddress peer_, LoopConfig *config_)
     {
         io = io_;
+        peer = peer_;
         config = config_;
         lastActive = began = MonoTime.currTime;
     }

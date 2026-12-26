@@ -372,6 +372,13 @@ struct HTTPRequest
         return queryArgument(connection.head.query, key);
     }
 
+    /// Numeric IP address of the client, without port. Behind a reverse proxy,
+    /// this is the proxy.
+    string remoteAddress()
+    {
+        return connection.peer.toString();
+    }
+
     /// Drop the connection without answering, discarding any reply already
     /// queued. Takes effect once the handler returns.
     void refuse()
@@ -1025,6 +1032,7 @@ void ws_handle_upgrade(ref HTTPRequest req, ref ServerState state,
     LoopConfig *config = &state.config;
     string[string] params = req.params;
     string query = conn.head.query.idup;
+    string address = req.remoteAddress;
     ResponseHeader[3] headers = [
         ResponseHeader("Upgrade", "websocket"),
         ResponseHeader("Connection", "Upgrade"),
@@ -1036,7 +1044,7 @@ void ws_handle_upgrade(ref HTTPRequest req, ref ServerState state,
             WebSocketConnection ws = WebSocketConnection(io, extra,
                 config.maxWebSocketMessage, config.webSocketTimeout);
             ws.params = params;
-            ws.setRequest(fields, query);
+            ws.setRequest(fields, query, address);
             ws_start(ws, config, handler);
         });
 }

@@ -869,6 +869,49 @@ void testStreamClientLeft()
     check(other.read().status == 404, "slot not released");
 }
 
+void testRemoteAddress()
+{
+    writeln("test: client address");
+    foreach (StartFlags flags; [StartFlags.none, StartFlags.dualStack])
+    {
+        HTTPServer server = new HTTPServer()
+            .get("/ip", (ref HTTPRequest req)
+            {
+                req.reply(200, HTTPReply.copyBuffer(req.remoteAddress), "text/plain");
+            })
+            .websocket("/ws", (WebSocketConnection ws) { ws.sendText(ws.remoteAddress); });
+        try
+            server.start(0, flags);
+        catch (SocketException ex)
+        {
+            writeln("  skipped, no IPv6: ", ex.msg);
+            continue;
+        }
+        scope(exit) server.stop();
+
+        Client c = Client.open(server.port);
+        scope(exit) c.close();
+        // Twice, the address belongs to the connection
+        foreach (i; 0 .. 2)
+        {
+            c.send("GET /ip HTTP/1.1\r\nHost: t\r\n\r\n");
+            Response r = c.read();
+            check(r.body_ == "127.0.0.1", text("client address: ", r));
+        }
+        check(wsOpen(c, "/ws"), "upgrade failed");
+        check(readFrame(c).payload == "127.0.0.1", "client address in a WebSocket");
+
+        if (flags == StartFlags.none)
+            continue;
+        Client c6;
+        c6.sock = new TcpSocket(new Internet6Address("::1", server.port));
+        scope(exit) c6.close();
+        c6.send("GET /ip HTTP/1.1\r\nHost: t\r\n\r\n");
+        Response r = c6.read();
+        check(r.body_ == "::1", text("IPv6 client address: ", r));
+    }
+}
+
 /// Status answered by server p to a WebSocket upgrade of path with these header lines.
 int upgradeStatus(ushort p, string path, string lines)
 {
@@ -1089,6 +1132,7 @@ void main()
     testTrickle();
     testLingerFlood();
     testStreamClientLeft();
+    testRemoteAddress();
 
     writeln();
     if (failures > 0)

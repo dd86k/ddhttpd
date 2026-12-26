@@ -9,7 +9,7 @@ version (Windows)
 {
     import core.sys.windows.winsock2 : SOCKET, INVALID_SOCKET, WSAGetLastError,
         WSAEWOULDBLOCK, WSAEINTR, ioctlsocket, FIONBIO, closesocket, SD_BOTH, SD_SEND,
-        IPPROTO_TCP, TCP_NODELAY;
+        IPPROTO_TCP, sockaddr_in, sockaddr_in6, TCP_NODELAY;
     static import core.sys.windows.winsock2;
     alias ws2 = core.sys.windows.winsock2;
 
@@ -40,7 +40,7 @@ else
 {
     import core.stdc.errno : errno, EAGAIN, EWOULDBLOCK, EINTR;
     import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
-    import core.sys.posix.netinet.in_ : IPPROTO_TCP;
+    import core.sys.posix.netinet.in_ : IPPROTO_TCP, sockaddr_in, sockaddr_in6;
     import core.sys.posix.netinet.tcp : TCP_NODELAY;
     public import core.sys.posix.poll : pollfd, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL;
     static import core.sys.posix.poll;
@@ -119,10 +119,64 @@ ptrdiff_t recvSome(socket_t s, void[] buf)
         return ws2.recv(s, buf.ptr, buf.length, 0);
 }
 
-/// Accept a pending connection from listener. Returns the socket, or BAD_SOCKET.
-socket_t acceptSocket(socket_t listener)
+/// Address of a client, as filled in by accept.
+union PeerAddress
 {
-    return ws2.accept(listener, null, null);
+    ws2.sockaddr any;
+    sockaddr_in ip4;
+    sockaddr_in6 ip6;
+
+    /// Numeric address without port, or null if neither IPv4 nor IPv6. IPv4
+    /// clients of a dual stack socket come out as plain IPv4.
+    string toString() const
+    {
+        import std.conv : text;
+        import std.socket : Internet6Address;
+
+        const(ubyte)[] b;
+        if (any.sa_family == ws2.AF_INET)
+            b = (cast(const(ubyte)*)&ip4.sin_addr)[0 .. 4];
+        else if (any.sa_family == ws2.AF_INET6)
+        {
+            static immutable ubyte[12] MAPPED = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+            b = (cast(const(ubyte)*)&ip6.sin6_addr)[0 .. 16];
+            if (b[0 .. 12] != MAPPED)
+                return new Internet6Address(ip6).toAddrString();
+            b = b[12 .. 16];
+        }
+        else
+            return null;
+        // NOTE: Not InternetAddress, it uses inet_ntoa which may share one
+        //       buffer between threads.
+        return text(b[0], ".", b[1], ".", b[2], ".", b[3]);
+    }
+}
+unittest
+{
+    PeerAddress peer;
+    assert(peer.toString() is null);
+
+    peer.ip4.sin_family = ws2.AF_INET;
+    (cast(ubyte*)&peer.ip4.sin_addr)[0 .. 4] = [192, 0, 2, 255];
+    assert(peer.toString() == "192.0.2.255");
+
+    peer = PeerAddress.init;
+    peer.ip6.sin6_family = ws2.AF_INET6;
+    ubyte[] b = (cast(ubyte*)&peer.ip6.sin6_addr)[0 .. 16];
+    b[15] = 1;
+    assert(peer.toString() == "::1");
+    b[0 .. 4] = [0x20, 0x01, 0x0d, 0xb8];
+    assert(peer.toString() == "2001:db8::1");
+    b[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1];
+    assert(peer.toString() == "192.0.2.1");
+}
+
+/// Accept a pending connection from listener and store its address in peer.
+/// Returns the socket, or BAD_SOCKET.
+socket_t acceptSocket(socket_t listener, out PeerAddress peer)
+{
+    ws2.socklen_t len = PeerAddress.sizeof;
+    return ws2.accept(listener, &peer.any, &len);
 }
 
 /// Close s.

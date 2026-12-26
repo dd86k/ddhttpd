@@ -153,6 +153,12 @@ struct WebSocketConnection
         return queryArgument(link.query, key);
     }
 
+    /// Numeric IP address of the client, see HTTPRequest.remoteAddress.
+    string remoteAddress() const
+    {
+        return link.address;
+    }
+
     /// URL parameters extracted from a pattern route (e.g. /ws/:id → params["id"]).
     string[string] params;
 
@@ -170,11 +176,12 @@ package(ddhttpd):
         link.ioLock = new Mutex;
     }
 
-    /// Keep headers and query of the upgrade request for the handler.
-    void setRequest(HeaderField[] headers, string query)
+    /// Keep headers, query and client address of the upgrade request for the handler.
+    void setRequest(HeaderField[] headers, string query, string address)
     {
         link.headers = headers;
         link.query = query;
+        link.address = address;
     }
 
     /// Close the socket for every copy, once the handler returned.
@@ -210,6 +217,8 @@ private:
         HeaderField[] headers;
         /// Query string of the upgrade request, still encoded
         string      query;
+        /// Numeric IP address of the client
+        string      address;
     }
     Link link;
 

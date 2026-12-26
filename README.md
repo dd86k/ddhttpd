@@ -52,6 +52,23 @@ server.get("/count", (ref HTTPRequest req)
 });
 ```
 
+## Client address
+
+`req.remoteAddress` is the IP address of the client, without port, for logs or
+rate limits. `ws.remoteAddress` does the same in WebSocket handlers.
+
+Behind a reverse proxy, it is the address of the proxy. Only then read the
+client from a header the proxy sets, since anyone else can forge it:
+
+```d
+string client = req.remoteAddress;
+if (client == "127.0.0.1") // our proxy
+    if (string real_ = req.header("X-Real-IP"))
+        client = real_;
+```
+
+One IPv6 client usually owns a whole /64, so limit by the first 64 bits.
+
 ## WebSockets
 
 Browsers may only connect from the same origin. Replace that rule with
