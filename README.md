@@ -16,6 +16,7 @@ Features:
 - WebSockets
 - Optional thread pool sharing one listening socket
 - Limits: upload size (8 MiB by default), header size, idle and slow clients, connection count
+- Request check before the body is read, for logins, rate limits and larger uploads
 
 ## Example
 
@@ -51,6 +52,34 @@ server.get("/count", (ref HTTPRequest req)
     }, ContentType.textPlain);
 });
 ```
+
+## Refusing requests early
+
+Request bodies are held in memory, so a large `maxUploadSize` lets anyone use
+that much per connection. `requestCheck` runs once the headers are in, before
+the body is read and before `100 Continue`. Keep the server limit small and
+raise it for those who logged in:
+
+```d
+server.maxUploadSize(64 * 1024)
+    .requestCheck((ref HTTPRequest req)
+    {
+        if (startsWith(req.path, "/upload/") == false)
+            return true;
+        if (loggedIn(req) == false)
+        {
+            req.addHeader("WWW-Authenticate", `Basic realm="uploads"`);
+            req.reply(401, HTTPReply.staticBuffer("Login required"), ContentType.textPlain);
+            return false;
+        }
+        req.maxUploadSize(64 * 1024 * 1024);
+        return true;
+    });
+```
+
+Returning false without a reply answers 403. The check runs on the server
+thread for every request, so it should be quick. A refused request that has a
+body closes the connection.
 
 ## Client address
 

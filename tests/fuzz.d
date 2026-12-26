@@ -192,6 +192,12 @@ void serveTarget(const(ubyte)[] data)
     HTTPServer server = new HTTPServer()
         .maxUploadSize(1 << 20)
         .connectionTimeout(2)
+        .requestCheck((ref HTTPRequest req)
+        {
+            if (req.method == "POST")
+                req.maxUploadSize(1 << 16);
+            return req.path != "/user/42";
+        })
         .get("/", (ref HTTPRequest req) => answer(req, "ok"))
         .post("/echo", (ref HTTPRequest req) => answer(req, cast(const(char)[])req.payload))
         .get("/user/:id", (ref HTTPRequest req) => answer(req, req.params["id"]))

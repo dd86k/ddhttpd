@@ -379,6 +379,14 @@ struct HTTPRequest
         return connection.peer.toString();
     }
 
+    /// Set the largest body accepted for this request in bytes, in place of
+    /// the limit of the server. 0 means unlimited. Only of use in a
+    /// requestCheck, the body is already there afterwards.
+    void maxUploadSize(size_t limit)
+    {
+        connection.uploadLimit = limit;
+    }
+
     /// Drop the connection without answering, discarding any reply already
     /// queued. Takes effect once the handler returns.
     void refuse()
@@ -403,7 +411,8 @@ class HTTPServer
     }
     
     /// Set the maximum allowed upload body size in bytes. Bodies are held in
-    /// memory. 0 means unlimited. Default is 8 MiB.
+    /// memory. 0 means unlimited. Default is 8 MiB. A requestCheck can change
+    /// it for one request.
     typeof(this) maxUploadSize(size_t limit)
     {
         state.config.maxUploadSize = limit;
@@ -609,6 +618,18 @@ class HTTPServer
         return this;
     }
 
+    /// Decide which requests to accept with check, called on the event loop
+    /// thread once the headers are in and before the body is read, so payload
+    /// and params are empty. Returning false answers 403, unless check replied
+    /// itself. Exceptions are answered as in a route handler. Headers added
+    /// with addHeader stay for the handler. Runs for every request, unknown
+    /// paths and WebSocket upgrades included. null accepts everything, the default.
+    typeof(this) requestCheck(bool delegate(ref HTTPRequest) check)
+    {
+        state.request_check = check;
+        return this;
+    }
+
     /// Get the port the server is listening on (useful when started with port 0).
     ushort port()
     {
@@ -721,6 +742,7 @@ private:
         state.bound_port = addressPort(state.listener.localAddress);
 
         state.config.debugLog = (flags & StartFlags.debugLog) != 0;
+        state.config.check = &admit;
         state.config.handler = &serve;
 
         // Each loop thread keeps this instance reachable through its loop and
@@ -795,8 +817,8 @@ private:
         return sock;
     }
 
-    /// Route the request held by conn.
-    void serve(Connection conn)
+    /// Decoded path of the request held by conn, or null after answering 400 to a bad one.
+    static string decodePath(Connection conn)
     {
         string path = percentDecode(conn.head.path, false);
         // Would climb out of a directory in a handler serving files
@@ -807,11 +829,49 @@ private:
         if (bad)
         {
             conn.respond(HTTPStatus.badRequest, null, BodyMemory.persistent, null, null);
+            return null;
+        }
+        return path;
+    }
+
+    /// Run the request check, if any, on the request held by conn.
+    void admit(Connection conn)
+    {
+        if (state.request_check is null)
+        {
+            conn.admitted = true;
             return;
         }
 
+        string path = decodePath(conn);
+        if (path is null)
+            return;
+
+        HTTPRequest req = HTTPRequest(conn, methodString(conn.head.method), path);
+        try
+        {
+            bool allowed = state.request_check(req);
+            if (conn.responded || conn.refused)
+                return;
+            if (allowed == false)
+                throw new HTTPServerException(HTTPStatus.forbidden);
+            conn.headers = req.response_headers;
+            conn.admitted = true;
+        }
+        catch (Exception ex)
+            answerException(req, ex);
+    }
+
+    /// Route the request held by conn.
+    void serve(Connection conn)
+    {
+        string path = decodePath(conn);
+        if (path is null)
+            return;
+
         HTTPRequest req = HTTPRequest(conn, methodString(conn.head.method), path);
         req.payload = conn.payload;
+        req.response_headers = conn.headers;
 
         try
         {
@@ -842,47 +902,53 @@ private:
             throw new HTTPServerException(HTTPStatus.notFound);
         }
         catch (Exception ex)
+            answerException(req, ex);
+    }
+
+    /// Answer req after its handler or check threw ex.
+    void answerException(ref HTTPRequest req, Exception ex)
+    {
+        Connection conn = req.connection;
+
+        // Thrown after replying, the reply stands
+        if (conn.responded)
         {
-            // Thrown after replying, the reply stands
-            if (conn.responded)
+            reportThrown(&state.config, "handler threw after replying", ex);
+            return;
+        }
+
+        // HTTPServerException is a deliberate reply, not a failure
+        if (cast(HTTPServerException)ex is null)
+            reportThrown(&state.config, "handler threw", ex);
+
+        try
+        {
+            if (state.on_error_exception)
+                return state.on_error_exception(req, ex);
+
+            // The handler's headers may be what failed
+            req.response_headers = null;
+
+            if (HTTPServerException hex = cast(HTTPServerException)ex)
             {
-                reportThrown(&state.config, "handler threw after replying", ex);
-                return;
+                char[20] num = void;
+                const(char)[] page = "<!DOCTYPE html><html><body>" ~
+                    formatDecimal(hex.status, num) ~ " - " ~ escapeHtml(hex.msg) ~
+                    "</body></html>";
+                req.reply(hex.status, HTTPReply.copyBuffer(page), ContentType.textHtml);
             }
-
-            // HTTPServerException is a deliberate reply, not a failure
-            if (cast(HTTPServerException)ex is null)
-                reportThrown(&state.config, "handler threw", ex);
-
-            try
+            else
             {
-                if (state.on_error_exception)
-                    return state.on_error_exception(req, ex);
-
-                // The handler's headers may be what failed
-                req.response_headers = null;
-
-                if (HTTPServerException hex = cast(HTTPServerException)ex)
-                {
-                    char[20] num = void;
-                    const(char)[] page = "<!DOCTYPE html><html><body>" ~
-                        formatDecimal(hex.status, num) ~ " - " ~ escapeHtml(hex.msg) ~
-                        "</body></html>";
-                    req.reply(hex.status, HTTPReply.copyBuffer(page), ContentType.textHtml);
-                }
-                else
-                {
-                    req.reply(HTTPStatus.internalServerError,
-                        HTTPReply.staticBuffer(
-                            `<!DOCTYPE html><html><body>Internal server error</body></html>`),
-                        ContentType.textHtml);
-                }
+                req.reply(HTTPStatus.internalServerError,
+                    HTTPReply.staticBuffer(
+                        `<!DOCTYPE html><html><body>Internal server error</body></html>`),
+                    ContentType.textHtml);
             }
-            catch (Exception ex2)
-            {
-                reportThrown(&state.config, "error reply threw, dropping connection", ex2);
-                conn.refused = true;
-            }
+        }
+        catch (Exception ex2)
+        {
+            reportThrown(&state.config, "error reply threw, dropping connection", ex2);
+            conn.refused = true;
         }
     }
 
@@ -945,6 +1011,8 @@ struct ServerState
     Route[string][string] exact_routes;
     PathPattern[] pattern_routes;
     WSRoute[] ws_routes;
+    /// Accepts or refuses requests before their body is read, null for all
+    bool delegate(ref HTTPRequest) request_check;
     /// Accepts or refuses WebSocket upgrades, null for same origin only
     bool delegate(ref HTTPRequest) ws_check;
     ErrorHandler on_error_exception;

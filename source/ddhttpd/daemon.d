@@ -59,6 +59,8 @@ struct LoopConfig
     Duration webSocketTimeout = 60.seconds;
     /// Report failures to stderr
     bool debugLog;
+    /// Decide on a request before its body is read, by setting admitted or answering.
+    void delegate(Connection) check;
     /// Run the route for a request.
     void delegate(Connection) handler;
     /// Connections currently open across all loops
@@ -297,6 +299,12 @@ final class Connection
     bool responded;
     /// Set when the handler wants the connection dropped without an answer
     bool refused;
+    /// Set by the check to go on with the request
+    bool admitted;
+    /// Largest body accepted for the current request, 0 for no limit
+    size_t uploadLimit;
+    /// Response headers the check left for the handler
+    ResponseHeader[] headers;
     /// Address the client connected from
     PeerAddress peer;
 
@@ -634,13 +642,16 @@ private:
 
         headEnd = rstart = end;
 
+        if (admit() == false)
+            return true;
+
         final switch (head.framing)
         {
         case BodyFraming.none:
             dispatch();
             return true;
         case BodyFraming.length:
-            if (config.maxUploadSize && head.contentLength > config.maxUploadSize)
+            if (uploadLimit && head.contentLength > uploadLimit)
             {
                 fail(413);
                 return true;
@@ -693,7 +704,7 @@ private:
         size_t used;
         ChunkedDecoder.Result r = chunks.feed(rbuf[rstart .. rend], payload, used);
         rstart += used;
-        if (config.maxUploadSize && payload.length > config.maxUploadSize)
+        if (uploadLimit && payload.length > uploadLimit)
         {
             fail(413);
             return true;
@@ -713,12 +724,39 @@ private:
         }
     }
 
+    /// Run the check on a request whose body is still to be read. False once
+    /// it is answered or dropped.
+    bool admit()
+    {
+        uploadLimit = config.maxUploadSize;
+        admitted = false;
+        // An answer leaves the body unread, it must not pass for the next request
+        closeAfter = head.framing == BodyFraming.chunked || head.contentLength > 0;
+        if (run(config.check) == false)
+            return false;
+        if (admitted && responded == false)
+        {
+            closeAfter = false;
+            return true;
+        }
+        if (responded == false)
+            fail(500);
+        return false;
+    }
+
     /// Hand the complete request to its route.
     void dispatch()
     {
+        if (run(config.handler) && responded == false)
+            fail(500);
+    }
+
+    /// Call callback on the request. False when it failed or dropped the connection.
+    bool run(void delegate(Connection) callback)
+    {
         refused = false;
         try
-            config.handler(this);
+            callback(this);
         catch (Throwable t)
         {
             // Every Exception is answered by the handler, so this is an Error
@@ -729,15 +767,14 @@ private:
                 closeAfter = true;
             else // response left half built
                 close();
-            return;
+            return false;
         }
         if (refused)
         {
             close();
-            return;
+            return false;
         }
-        if (responded == false)
-            fail(500);
+        return true;
     }
 
     /// Answer with an empty error response, then close.
@@ -910,6 +947,7 @@ private:
 
         head = RequestHead.init;
         payload = null;
+        headers = null;
         headEnd = 0;
         headStarted = false;
         began = MonoTime.currTime;

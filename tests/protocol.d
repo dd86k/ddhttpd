@@ -912,6 +912,149 @@ void testRemoteAddress()
     }
 }
 
+void testRequestCheck()
+{
+    import core.atomic : atomicLoad, atomicOp;
+
+    writeln("test: request check before the body");
+    shared int checks;
+    shared int handled;
+    HTTPServer server = new HTTPServer()
+        .maxUploadSize(8)
+        .requestCheck((ref HTTPRequest req)
+        {
+            atomicOp!"+="(checks, 1);
+            check(req.payload.length == 0, "payload before the body was read");
+            switch (req.path)
+            {
+            case "/deny":
+                return false;
+            case "/login":
+                req.addHeader("WWW-Authenticate", "Basic");
+                req.reply(401, HTTPReply.staticBuffer("login"), "text/plain");
+                return false;
+            case "/replied": // The reply wins over the result
+                req.reply(429, HTTPReply.staticBuffer("slow"), "text/plain");
+                return true;
+            case "/throw":
+                throw new Exception("check failed");
+            case "/error":
+                throw new Error("check broke");
+            case "/drop":
+                req.refuse();
+                return true;
+            case "/large":
+                req.maxUploadSize(100);
+                break;
+            case "/small":
+                req.maxUploadSize(2);
+                break;
+            default:
+            }
+            req.addHeader("X-Check", req.header("X-Name"));
+            return true;
+        })
+        .get("/", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+        })
+        .websocket("/ws", (WebSocketConnection ws) { ws.sendText("hi"); })
+        .websocket("/deny", (WebSocketConnection ws) { ws.sendText("hi"); });
+    foreach (string path; ["/deny", "/login", "/replied", "/throw", "/error", "/drop",
+        "/large", "/small", "/echo"])
+        server.post(path, (ref HTTPRequest req)
+        {
+            atomicOp!"+="(handled, 1);
+            req.reply(200, HTTPReply.copyBuffer(req.payload), "text/plain");
+        });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+
+    // Answered from the headers alone, no 100 Continue and no body sent
+    int[string] refusals = ["/deny": 403, "/login": 401, "/replied": 429, "/throw": 500, "/error": 500];
+    foreach (string path, int status; refusals)
+        foreach (string framing; ["Content-Length: 5", "Transfer-Encoding: chunked",
+            "Content-Length: 5\r\nExpect: 100-continue"])
+        {
+            Client c = Client.open(server.port);
+            scope(exit) c.close();
+            c.send("POST " ~ path ~ " HTTP/1.1\r\nHost: t\r\n" ~ framing ~ "\r\n\r\n");
+            Response r = c.read();
+            check(r.status == status, text(path, " ", framing, ": ", r));
+            check(r.headers.get("connection", "") == "close", text(path, " stays open: ", r));
+        }
+
+    // An unread body never passes for a request
+    {
+        Client c = Client.open(server.port);
+        scope(exit) c.close();
+        string inner = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+        c.send(text("POST /login HTTP/1.1\r\nHost: t\r\nContent-Length: ", inner.length, "\r\n\r\n", inner));
+        Response r = c.read();
+        check(r.status == 401 && r.body_ == "login", text(r));
+        check(r.headers.get("www-authenticate", "") == "Basic", text(r));
+        check(c.closedSilently(), "body answered as a request");
+    }
+    {
+        Client c = Client.open(server.port);
+        scope(exit) c.close();
+        c.send("POST /drop HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n");
+        check(c.closedSilently(), "dropped request got an answer");
+    }
+    check(atomicLoad(handled) == 0, "handler ran for a refused request");
+
+    // Without a body, refusals and accepted requests share a connection. The
+    // limit and headers of a request end with it.
+    int before = atomicLoad(checks);
+    Client c = Client.open(server.port);
+    scope(exit) c.close();
+    c.send("GET /deny HTTP/1.1\r\nHost: t\r\n\r\n" ~
+        "GET / HTTP/1.1\r\nHost: t\r\nX-Name: one\r\n\r\n" ~
+        "POST /large HTTP/1.1\r\nHost: t\r\nX-Name: two\r\nContent-Length: 10\r\n\r\n0123456789" ~
+        "POST /large HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n" ~
+        "GET /nowhere HTTP/1.1\r\nHost: t\r\n\r\n" ~
+        "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n0123456789");
+    Response r = c.read();
+    check(r.status == 403 && "connection" !in r.headers, text(r));
+    r = c.read();
+    check(r.body_ == "hello" && r.headers.get("x-check", "") == "one", text(r));
+    r = c.read();
+    check(r.body_ == "0123456789" && r.headers.get("x-check", "") == "two", text(r));
+    r = c.read();
+    check(r.body_ == "0123456789" && r.headers.get("x-check", "none") == "", text(r));
+    r = c.read();
+    check(r.status == 404, text(r));
+    r = c.read();
+    check(r.status == 413, text("limit kept from an earlier request: ", r));
+    check(atomicLoad(checks) - before == 6, "check did not run once per request");
+
+    foreach (string rest; ["Content-Length: 3\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"])
+    {
+        Client small = Client.open(server.port);
+        scope(exit) small.close();
+        small.send("POST /small HTTP/1.1\r\nHost: t\r\n" ~ rest);
+        r = small.read();
+        check(r.status == 413, text("lowered limit: ", r));
+    }
+
+    Client expect = Client.open(server.port);
+    scope(exit) expect.close();
+    expect.send("POST /large HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n");
+    check(expect.read().status == 100, "no 100 Continue once accepted");
+    expect.send("0123456789");
+    check(expect.read().body_ == "0123456789", "body after 100 Continue");
+
+    Client bad = Client.open(server.port);
+    scope(exit) bad.close();
+    bad.send("GET /a/%2e%2e/login HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(bad.read().status == 400, "dot segment reached the check");
+
+    Client ws = Client.open(server.port);
+    scope(exit) ws.close();
+    check(wsOpen(ws, "/ws") && readFrame(ws).payload == "hi", "accepted WebSocket upgrade");
+    check(upgradeStatus(server.port, "/deny", "") == 403, "refused WebSocket upgrade");
+}
+
 /// Status answered by server p to a WebSocket upgrade of path with these header lines.
 int upgradeStatus(ushort p, string path, string lines)
 {
@@ -1133,6 +1276,7 @@ void main()
     testLingerFlood();
     testStreamClientLeft();
     testRemoteAddress();
+    testRequestCheck();
 
     writeln();
     if (failures > 0)
