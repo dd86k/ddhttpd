@@ -771,6 +771,17 @@ void testStreaming()
     }
 }
 
+void testStreamPace()
+{
+    writeln("test: pace of a stream that waits often");
+    MonoTime begin = MonoTime.currTime;
+    Response r = exchange(text("GET /stream?n=", 200 * 7001, "&wait HTTP/1.1\r\nHost: t\r\n\r\n"));
+    Duration took = MonoTime.currTime - begin;
+    check(r.body_.length == 200 * 7001, text(r.body_.length, " bytes"));
+    // 2 seconds if each of the 200 waits took the longest retry delay
+    check(took < dur!"seconds"(1), text("200 waits took ", took));
+}
+
 void testHandlerError()
 {
     writeln("test: Error in a handler");
@@ -1055,6 +1066,309 @@ void testRequestCheck()
     check(upgradeStatus(server.port, "/deny", "") == 403, "refused WebSocket upgrade");
 }
 
+/// Uploads streamed by uploadCheck: started, whole, and given up
+shared int uploads, uploadsWhole, uploadsAborted;
+/// Bytes the writer of uploadCheck took
+shared size_t uploadBytes;
+/// Lets the writer of /upload/hold take data
+shared bool uploadGate;
+
+/// Stream the body of /upload requests, the rest of the path picks how.
+bool uploadCheck(ref HTTPRequest req)
+{
+    import core.atomic : atomicLoad, atomicOp;
+    import std.algorithm.comparison : min;
+    import std.algorithm.searching : startsWith;
+
+    if (req.path.startsWith("/upload") == false)
+        return true;
+
+    string how = req.path["/upload".length .. $];
+    ubyte[] got;
+    bool waited;
+    atomicOp!"+="(uploads, 1);
+    req.maxUploadSize(how == "/small" ? 8 : 0);
+    req.streamBody((const(ubyte)[] data)
+    {
+        check(data.length > 0, "writer called without data");
+        switch (how)
+        {
+        case "/full":
+            throw new HTTPServerException(507);
+        case "/throw":
+            throw new Exception("writer failed");
+        case "/error":
+            throw new Error("writer broke");
+        case "/abort":
+            return STREAM_ABORT;
+        case "/toomuch":
+            return data.length + 1;
+        case "/hold":
+            if (atomicLoad(uploadGate) == false)
+                return STREAM_WAIT;
+            break;
+        case "/pieces": // Waits before each odd sized piece, in both ways
+            waited = waited == false;
+            if (waited)
+                return got.length & 1 ? 0 : STREAM_WAIT;
+            data = data[0 .. min($, 7001)];
+            break;
+        default:
+        }
+        got ~= data;
+        atomicOp!"+="(uploadBytes, data.length);
+        return data.length;
+    },
+    (ref HTTPRequest r)
+    {
+        atomicOp!"+="(uploadsWhole, 1);
+        check(r.payload.length == 0, "streamed body also in payload");
+        switch (how)
+        {
+        case "/late":
+            throw new HTTPServerException(HTTPStatus.conflict);
+        case "/silent":
+            return;
+        default:
+            r.addHeader("X-Name", r.header("X-Name"));
+            r.reply(200, HTTPReply.copyBuffer(got), "text/plain");
+        }
+    },
+    () { atomicOp!"+="(uploadsAborted, 1); });
+
+    if (how == "/deny")
+        return false;
+    if (how == "/checkthrow")
+        throw new Exception("check failed");
+    if (how == "/twice")
+        req.streamBody((const(ubyte)[] data) => data.length, (ref HTTPRequest r) {});
+    req.addHeader("X-Check", "yes");
+    return true;
+}
+
+/// Wait up to msecs for counter to reach count.
+bool reaches(T)(ref shared T counter, T count, int msecs = 1000)
+{
+    import core.atomic : atomicLoad;
+
+    MonoTime until = MonoTime.currTime + dur!"msecs"(msecs);
+    while (atomicLoad(counter) < count && MonoTime.currTime < until)
+        Thread.sleep(dur!"msecs"(2));
+    return atomicLoad(counter) == count;
+}
+
+/// Body s in chunks of size bytes.
+string chunked(string s, size_t size)
+{
+    import std.format : format;
+
+    string r;
+    while (s.length)
+    {
+        size_t n = s.length < size ? s.length : size;
+        r ~= format("%x\r\n%s\r\n", n, s[0 .. n]);
+        s = s[n .. $];
+    }
+    return r ~ "0\r\n\r\n";
+}
+
+void testStreamBody()
+{
+    import core.atomic : atomicStore;
+    import std.functional : toDelegate;
+
+    writeln("test: streamed request bodies");
+    HTTPServer server = new HTTPServer()
+        .maxUploadSize(100)
+        .requestCheck(toDelegate(&uploadCheck))
+        .get("/", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+        })
+        .post("/late", (ref HTTPRequest req)
+        {
+            req.streamBody((const(ubyte)[] data) => data.length, (ref HTTPRequest r) {});
+        });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+
+    int whole, aborted;
+
+    // Both framings, with and without waits, then more requests on the same connection
+    Client c = Client.open(server.port);
+    scope(exit) c.close();
+    foreach (string path; ["/upload", "/upload/pieces"])
+        foreach (size_t size; [0, 1, 7001, 200_000])
+        {
+            string data = streamPattern(size);
+            foreach (string rest; [text("Content-Length: ", size, "\r\n\r\n", data),
+                "Transfer-Encoding: chunked\r\n\r\n" ~ chunked(data, 5000)])
+            {
+                Thread t = new Thread({
+                    c.send("POST " ~ path ~ " HTTP/1.1\r\nHost: t\r\nX-Name: me\r\n" ~ rest ~
+                        "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+                });
+                t.start();
+                Response r = c.read();
+                string what = text(path, " ", size, " ", rest[0 .. 14], ": ");
+                check(r.status == 200 && r.body_ == data, text(what, r.status, ", ", r.body_.length, " bytes"));
+                check(r.headers.get("x-name", "") == "me" && r.headers.get("x-check", "") == "yes",
+                    text(what, r.headers));
+                r = c.read();
+                check(r.body_ == "hello", text(what, "next request: ", r.status));
+                t.join();
+                ++whole;
+            }
+        }
+    c.send("GET /upload HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(c.read().status == 200, "request without a body");
+    ++whole;
+    check(reaches(uploadsWhole, whole) && reaches(uploadsAborted, aborted), "ended uploads miscounted");
+
+    Client expect = Client.open(server.port);
+    scope(exit) expect.close();
+    expect.send("POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
+    check(expect.read().status == 100, "no 100 Continue before a streamed body");
+    expect.send("data");
+    check(expect.read().body_ == "data", "body after 100 Continue");
+    ++whole;
+
+    // Failures answer once, close, and clean up. 0 for no answer.
+    int[string] failed = ["/small": 413, "/full": 507, "/throw": 500, "/error": 500, "/abort": 0,
+        "/toomuch": 0, "/deny": 403, "/checkthrow": 500, "/twice": 500];
+    foreach (string how, int status; failed)
+        foreach (string rest; ["Content-Length: 10\r\n\r\n0123456789",
+            "Transfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n"])
+        {
+            Client f = Client.open(server.port);
+            scope(exit) f.close();
+            f.send("POST /upload" ~ how ~ " HTTP/1.1\r\nHost: t\r\n" ~ rest);
+            if (status)
+            {
+                Response r = f.read();
+                check(r.status == status && r.headers.get("connection", "") == "close", text(how, ": ", r));
+            }
+            check(f.closedSilently(), how ~ " stays open");
+            check(reaches(uploadsAborted, ++aborted), how ~ " not cleaned up once");
+        }
+    {
+        Client f = Client.open(server.port);
+        scope(exit) f.close();
+        f.send("POST /upload HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nzz\r\n");
+        check(f.read().status == 400, "bad chunk in a streamed body");
+        check(reaches(uploadsAborted, ++aborted), "bad chunk not cleaned up once");
+    }
+    check(reaches(uploadsWhole, whole), "finished after a failure");
+
+    // Past the last byte, finished cleans up on its own
+    foreach (string how, int status; ["/late": 409, "/silent": 500])
+    {
+        Client f = Client.open(server.port);
+        scope(exit) f.close();
+        f.send("POST /upload" ~ how ~ " HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\n\r\nx");
+        check(f.read().status == status, how);
+        check(reaches(uploadsWhole, ++whole), how ~ " not finished");
+    }
+    Client late = Client.open(server.port);
+    scope(exit) late.close();
+    late.send("POST /late HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\n\r\nx");
+    check(late.read().status == 500, "streamBody accepted in a route handler");
+
+    check(reaches(uploadsAborted, aborted), "aborted after finished");
+    check(reaches(uploads, whole + aborted), "an upload never ended");
+}
+
+void testStreamBodyClient()
+{
+    import core.atomic : atomicLoad, atomicStore;
+    import std.functional : toDelegate;
+
+    writeln("test: streamed request bodies, paused and leaving clients");
+    HTTPServer server = new HTTPServer()
+        .connectionTimeout(1)
+        .requestCheck(toDelegate(&uploadCheck))
+        .get("/", (ref HTTPRequest req)
+        {
+            req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
+        });
+    server.start("127.0.0.1", 0);
+    scope(exit) server.stop();
+
+    enum string HOLD = "POST /upload/hold HTTP/1.1\r\nHost: t\r\n";
+    int aborted = atomicLoad(uploadsAborted);
+
+    // Leaving, while read and while paused
+    foreach (string start; ["POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc",
+        HOLD ~ "Content-Length: 100000\r\n\r\n" ~ streamPattern(50_000),
+        HOLD ~ "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"])
+    {
+        Client c = Client.open(server.port);
+        c.send(start);
+        Thread.sleep(dur!"msecs"(50));
+        c.close();
+        check(reaches(uploadsAborted, ++aborted, 2500), "client left unnoticed: " ~ start[0 .. 60]);
+    }
+
+    // Silent halfway, the timeout still applies
+    Client silent = Client.open(server.port);
+    scope(exit) silent.close();
+    silent.send("POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc");
+    check(reaches(uploadsAborted, ++aborted, 2500), "silent client kept");
+
+    // Paused past the timeout: whole bodies survive, even from clients done
+    // sending, and what a fast one sends stays with the system
+    int whole = atomicLoad(uploadsWhole);
+    size_t before = atomicLoad(uploadBytes);
+    string data = streamPattern(60_000);
+    Client[] held;
+    foreach (string rest; [text("Content-Length: ", data.length, "\r\n\r\n", data),
+        "Transfer-Encoding: chunked\r\n\r\n" ~ chunked(data, 5000), "Content-Length: 1\r\n\r\nx"])
+        foreach (bool shut; [false, true])
+        {
+            Client c = Client.open(server.port);
+            c.send(HOLD ~ rest);
+            if (shut)
+                c.sock.shutdown(SocketShutdown.SEND);
+            held ~= c;
+        }
+    scope(exit)
+        foreach (ref Client c; held)
+            c.close();
+
+    enum size_t FLOOD = 64 << 20;
+    Client flood = Client.open(server.port);
+    scope(exit) flood.close();
+    flood.send(HOLD ~ text("Content-Length: ", FLOOD, "\r\n\r\n"));
+    flood.sock.blocking = false;
+    ubyte[] junk = new ubyte[](1 << 16);
+    size_t sent;
+    MonoTime until = MonoTime.currTime + dur!"msecs"(2500);
+    while (MonoTime.currTime < until)
+    {
+        ptrdiff_t n = flood.sock.send(junk);
+        if (n > 0)
+            sent += n;
+        else
+            Thread.sleep(dur!"msecs"(20));
+    }
+    check(sent < FLOOD / 2, text("paused client sent ", sent, " bytes"));
+    check(atomicLoad(uploadBytes) == before, "writer took data while paused");
+    Client other = Client.open(server.port);
+    scope(exit) other.close();
+    other.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    check(other.read().body_ == "hello", "others not served during a pause");
+    check(atomicLoad(uploadsAborted) == aborted, "paused upload dropped");
+
+    atomicStore(uploadGate, true);
+    foreach (i, ref Client c; held)
+    {
+        Response r = c.read();
+        check(r.status == 200 && r.body_ == (i < 4 ? data : "x"),
+            text("paused upload ", i, ": ", r.status, ", ", r.body_.length, " bytes"));
+    }
+    check(reaches(uploadsWhole, whole + cast(int)held.length), "paused uploads not finished");
+}
+
 /// Status answered by server p to a WebSocket upgrade of path with these header lines.
 int upgradeStatus(ushort p, string path, string lines)
 {
@@ -1266,6 +1580,7 @@ void main()
     testIdleTimeout();
     testMaxConnections();
     testStreaming();
+    testStreamPace();
     testWebSocket();
     testWebSocketLimits();
     testWebSocketUpgrade();
@@ -1277,6 +1592,8 @@ void main()
     testStreamClientLeft();
     testRemoteAddress();
     testRequestCheck();
+    testStreamBody();
+    testStreamBodyClient();
 
     writeln();
     if (failures > 0)

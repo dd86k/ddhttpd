@@ -12,7 +12,7 @@ import ddhttpd.transport : Transport;
 import ddhttpd.utils : escapeHtml;
 import ddhttpd.websocket : WebSocketConnection, ws_compute_accept, ws_start;
 
-public import ddhttpd.daemon : StreamReader, STREAM_WAIT, STREAM_ABORT;
+public import ddhttpd.daemon : StreamReader, StreamWriter, STREAM_WAIT, STREAM_ABORT;
 
 /// Printable ddhttpd version
 enum DDHTTPD_VERSION = "0.2.0";
@@ -387,6 +387,34 @@ struct HTTPRequest
         connection.uploadLimit = limit;
     }
 
+    /// Pass the request body to writer as it arrives, in place of payload.
+    /// Only from a requestCheck, and the upload limit still applies.
+    ///
+    /// Then one of two runs, both on the event loop thread. finished replies
+    /// in place of a route once writer took the whole body. aborted cleans up
+    /// if that never happens: request refused, over the limit, or client gone.
+    ///
+    /// Exceptions from writer are answered as in a route handler, so throwing
+    /// `HTTPServerException(507)` works for a full disk.
+    void streamBody(StreamWriter writer, RequestHandler finished, void delegate() aborted = null)
+    {
+        if (writer is null || finished is null)
+            throw new Exception("Need handler function");
+        if (connection.admitted)
+            throw new Exception("Request body already read");
+        if (connection.sink)
+            throw new Exception("Request body already streamed");
+
+        HTTPRequest later = this; // the caller's copy is gone by then
+        connection.sinkFinished = ()
+        {
+            later.response_headers = later.connection.headers;
+            finished(later);
+        };
+        connection.sinkAborted = aborted;
+        connection.sink = writer;
+    }
+
     /// Drop the connection without answering, discarding any reply already
     /// queued. Takes effect once the handler returns.
     void refuse()
@@ -411,8 +439,8 @@ class HTTPServer
     }
     
     /// Set the maximum allowed upload body size in bytes. Bodies are held in
-    /// memory. 0 means unlimited. Default is 8 MiB. A requestCheck can change
-    /// it for one request.
+    /// memory unless streamed with HTTPRequest.streamBody. 0 means unlimited.
+    /// Default is 8 MiB. A requestCheck can change it for one request.
     typeof(this) maxUploadSize(size_t limit)
     {
         state.config.maxUploadSize = limit;
@@ -873,8 +901,20 @@ private:
         req.payload = conn.payload;
         req.response_headers = conn.headers;
 
+        if (Exception ex = conn.sinkError)
+        {
+            conn.sinkError = null;
+            return answerException(req, ex);
+        }
+
         try
         {
+            if (void delegate() finished = conn.sinkFinished)
+            {
+                conn.releaseSink();
+                return finished();
+            }
+
             if (state.exact_routes)
                 if (Route[string] *routes = req.path in state.exact_routes)
                     if (Route *route = req.method in *routes)

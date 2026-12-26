@@ -19,9 +19,16 @@ import ddhttpd.transport;
 /// buffer is only valid during the call.
 alias StreamReader = ptrdiff_t delegate(ubyte[] buffer);
 
-/// StreamReader result: no data yet, call again shortly.
+/// Take bytes from the start of data, the next part of a request body, and
+/// return how many. The rest is passed again. Return STREAM_WAIT when none can
+/// be taken yet, which pauses the client, or STREAM_ABORT to drop the
+/// connection. Runs on the event loop thread, so it must not block. The data is
+/// only valid during the call.
+alias StreamWriter = ptrdiff_t delegate(const(ubyte)[] data);
+
+/// StreamReader and StreamWriter result: not ready, call again shortly.
 enum ptrdiff_t STREAM_WAIT = -1;
-/// StreamReader result: drop the connection.
+/// StreamReader and StreamWriter result: drop the connection.
 enum ptrdiff_t STREAM_ABORT = -2;
 
 package(ddhttpd):
@@ -83,8 +90,6 @@ struct EventLoop
 
     /// Longest a wait may last, so that stop() is noticed reasonably quickly
     enum int POLL_INTERVAL = 100;
-    /// Wait between calls to a stream reader that had nothing ready
-    enum int STREAM_RETRY = 10;
 
     /// Accept and serve connections until running is cleared.
     void loop()
@@ -105,16 +110,19 @@ struct EventLoop
 
             if (accepting)
                 fds[0] = pollfd(listener, POLLIN, 0);
-            // Streams waiting on their reader are retried, not polled, as their
-            // sockets would report writable all along. Input buffered by TLS
+            // Streams waiting on their delegate are retried, not polled, as
+            // their sockets would report ready all along. Input buffered by TLS
             // is out of sight of poll, so it gets served right away.
             size_t count;
             bool waiting, buffered;
+            int timeout = POLL_INTERVAL;
             foreach (Connection c; conns)
             {
                 if (c.streamWaiting)
                 {
                     waiting = true;
+                    if (c.retryDelay < timeout)
+                        timeout = c.retryDelay;
                     continue;
                 }
                 if (c.inputBuffered)
@@ -126,7 +134,8 @@ struct EventLoop
                 polled[count++] = c;
             }
 
-            int timeout = buffered ? 0 : waiting ? STREAM_RETRY : POLL_INTERVAL;
+            if (buffered)
+                timeout = 0;
             if (base + count == 0)
                 Thread.sleep(timeout.msecs); // WSAPoll refuses an empty set
             else if (pollSockets(fds[0 .. base + count], timeout) < 0)
@@ -293,8 +302,16 @@ final class Connection
 {
     /// Request being served. Its slices stay valid until the response is sent.
     RequestHead head;
-    /// Request body
+    /// Request body, or with a sink, the part being handed to it
     ubyte[] payload;
+    /// Takes the request body as it arrives, null to collect it in payload
+    StreamWriter sink;
+    /// Answers the request once sink took the whole body
+    void delegate() sinkFinished;
+    /// Called when sinkFinished never will be, may be null
+    void delegate() sinkAborted;
+    /// What sink threw, for the handler to answer
+    Exception sinkError;
     /// Set once a response is queued for the current request
     bool responded;
     /// Set when the handler wants the connection dropped without an answer
@@ -396,6 +413,14 @@ final class Connection
         phase = Phase.write;
     }
 
+    /// Forget the sink without calling sinkAborted, for the handler to finish the upload.
+    void releaseSink()
+    {
+        sink = null;
+        sinkFinished = null;
+        sinkAborted = null;
+    }
+
     /// Queue a "101 Switching Protocols" response, then hand the transport and
     /// any bytes already received past the request to onUpgrade once it is sent.
     /// onUpgrade takes over the connection's count in LoopConfig.connections.
@@ -431,6 +456,12 @@ private:
     ChunkedDecoder chunks;
     /// Body bytes still expected when framing is length
     ulong remaining;
+    /// Body bytes decoded so far
+    ulong received;
+    /// Set once the whole body is decoded
+    bool bodyEnded;
+    /// Bytes of payload the sink already took
+    size_t delivered;
 
     /// Response head, and the body too when small or copied
     char[] wbuf;
@@ -450,8 +481,10 @@ private:
     /// Body bytes still owed by the stream, negative when the length is unknown
     long streamLeft;
     bool streamChunked;
-    /// Reader had nothing ready, retried by the loop instead of polled
+    /// Stream or sink was not ready, retried by the loop instead of polled
     bool streamWaiting;
+    /// Longest wait before that retry in msecs, 0 once data moved
+    int retryDelay;
     /// Stream data, with room for a chunk size line before it and CRLF after
     ubyte[] sbuf;
 
@@ -471,6 +504,9 @@ private:
     enum MIN_BODY_RATE = 500;
     /// Wait between checks for a client that left a waiting stream
     enum PEER_CHECK = 1.seconds;
+    /// Longest wait between retries of a stream or sink, in msecs. Starts at 1
+    /// and doubles, as a pipe that just moved data is soon ready for more.
+    enum int STREAM_RETRY = 10;
     /// Room for a chunk size in hex and its CRLF
     enum CHUNK_PREFIX = size_t.sizeof * 2 + 2;
 
@@ -678,50 +714,153 @@ private:
 
         phase = Phase.body_;
         began = MonoTime.currTime;
+        received = 0;
+        bodyEnded = false;
         return true;
     }
 
-    /// Take body bytes from the buffer. False when more input is needed.
+    /// Take body bytes from the buffer. False when more input is needed, or
+    /// the sink is not ready.
     bool stepBody()
     {
+        // The sink takes what it left before anything new gets decoded
+        if (sink is null || payload.length == 0)
+            if (int status = decodeBody())
+            {
+                fail(status);
+                return true;
+            }
+        if (sink && deliver() == false)
+            return streamWaiting == false;
+        if (bodyEnded == false)
+            return false;
+        dispatch();
+        return true;
+    }
+
+    /// Append the body bytes in the buffer to payload, and set bodyEnded after
+    /// the last. Return 0, or an error status.
+    int decodeBody()
+    {
+        size_t before = payload.length;
         if (head.framing == BodyFraming.length)
         {
             size_t avail = rend - rstart;
-            if (avail == 0)
-                return false;
             size_t take = remaining < avail ? cast(size_t)remaining : avail;
             payload ~= rbuf[rstart .. rstart + take];
             rstart += take;
             remaining -= take;
-            if (rstart == rend)
-                rstart = rend = headEnd;
-            if (remaining)
+            bodyEnded = remaining == 0;
+        }
+        else
+        {
+            size_t used;
+            ChunkedDecoder.Result r = chunks.feed(rbuf[rstart .. rend], payload, used);
+            rstart += used;
+            if (uploadLimit && received + (payload.length - before) > uploadLimit)
+                return 413;
+            if (r == ChunkedDecoder.Result.invalid)
+                return 400;
+            bodyEnded = r == ChunkedDecoder.Result.done;
+        }
+        received += payload.length - before;
+        if (rstart == rend)
+            rstart = rend = headEnd;
+        return 0;
+    }
+
+    /// Hand payload to the sink, then empty it. False when the sink is not
+    /// ready, or the upload failed.
+    bool deliver()
+    {
+        while (delivered < payload.length)
+        {
+            ptrdiff_t n;
+            try
+                n = sink(payload[delivered .. $]);
+            catch (Exception ex)
+            {
+                closeAfter = true; // the rest of the body stays unread
+                sinkError = ex;
+                dispatch();
+                abortSink();
                 return false;
-            dispatch();
-            return true;
+            }
+            catch (Throwable t)
+            {
+                reportThrown(config, "body writer failed", t);
+                fail(500);
+                return false;
+            }
+
+            if (n == STREAM_WAIT || n == 0)
+            {
+                pause();
+                return false;
+            }
+            if (n < 0 || n > payload.length - delivered)
+            {
+                close();
+                return false;
+            }
+            delivered += n;
+            retryDelay = 0;
         }
 
-        size_t used;
-        ChunkedDecoder.Result r = chunks.feed(rbuf[rstart .. rend], payload, used);
-        rstart += used;
-        if (uploadLimit && payload.length > uploadLimit)
+        streamWaiting = false;
+        delivered = 0;
+        payload.length = 0;
+        payload.assumeSafeAppend();
+        return true;
+    }
+
+    /// Forget the sink, if any, and let its owner clean up.
+    void abortSink()
+    {
+        if (sink is null)
+            return;
+        void delegate() aborted = sinkAborted;
+        releaseSink();
+        streamWaiting = false;
+        if (aborted is null)
+            return;
+        try
+            aborted();
+        catch (Throwable t)
+            reportThrown(config, "upload aborted callback threw", t);
+    }
+
+    /// Have the loop retry a stream or sink that was not ready, or close if
+    /// the client left meanwhile.
+    void pause()
+    {
+        streamWaiting = true;
+        retryDelay = retryDelay == 0 ? 1 : retryDelay * 2;
+        if (retryDelay > STREAM_RETRY)
+            retryDelay = STREAM_RETRY;
+        // The server is the one idle here, not the client
+        MonoTime now = MonoTime.currTime;
+        began += now - lastActive;
+        lastActive = now;
+        // Not polled meanwhile, so a client that left goes unnoticed
+        if (now >= peerCheck)
         {
-            fail(413);
-            return true;
+            peerCheck = now + PEER_CHECK;
+            if (clientLeft())
+                close();
         }
-        final switch (r)
-        {
-        case ChunkedDecoder.Result.invalid:
-            fail(400);
-            return true;
-        case ChunkedDecoder.Result.done:
-            dispatch();
-            return true;
-        case ChunkedDecoder.Result.more:
-            if (rstart == rend)
-                rstart = rend = headEnd;
+    }
+
+    /// Whether the client of a waiting stream or sink closed its side too early.
+    bool clientLeft()
+    {
+        if (phase != Phase.body_)
+            return peerGone(io.sock);
+        // The rest of the body may still wait here, sent before it closed
+        if (bodyEnded || io.hasBuffered() || peerGone(io.sock) == false)
             return false;
-        }
+        size_t unread = unreadBytes(io.sock);
+        return head.framing == BodyFraming.length ? unread < remaining : unread == 0;
     }
 
     /// Run the check on a request whose body is still to be read. False once
@@ -732,15 +871,15 @@ private:
         admitted = false;
         // An answer leaves the body unread, it must not pass for the next request
         closeAfter = head.framing == BodyFraming.chunked || head.contentLength > 0;
-        if (run(config.check) == false)
-            return false;
-        if (admitted && responded == false)
+        bool ran = run(config.check);
+        if (ran && admitted && responded == false)
         {
             closeAfter = false;
             return true;
         }
-        if (responded == false)
+        if (ran && responded == false)
             fail(500);
+        abortSink();
         return false;
     }
 
@@ -782,6 +921,7 @@ private:
     {
         closeAfter = true;
         respond(status, null, BodyMemory.persistent, null, null);
+        abortSink();
     }
 
     /// Send what is pending. True once everything went out, false when the
@@ -851,19 +991,11 @@ private:
 
         if (n == STREAM_WAIT)
         {
-            streamWaiting = true;
-            // The server is the one idle here, not the client
-            lastActive = MonoTime.currTime;
-            // Not polled meanwhile, so a client that left goes unnoticed
-            if (lastActive >= peerCheck)
-            {
-                peerCheck = lastActive + PEER_CHECK;
-                if (peerGone(io.sock))
-                    close();
-            }
+            pause();
             return false;
         }
         streamWaiting = false;
+        retryDelay = 0;
         if (n < 0 || n > room.length || (n == 0 && streamLeft > 0))
         {
             // Aborted, or the body cannot match what the head announced
@@ -971,7 +1103,7 @@ private:
             break;
         case Phase.body_:
             late = config.timeout > Duration.zero && (now - lastActive >= config.timeout ||
-                now - began >= config.timeout + (payload.length / MIN_BODY_RATE).seconds);
+                now - began >= config.timeout + (received / MIN_BODY_RATE).seconds);
             break;
         case Phase.write:
             late = config.timeout > Duration.zero && now - lastActive >= config.timeout;
@@ -988,6 +1120,7 @@ private:
     {
         if (phase == Phase.closed)
             return;
+        abortSink();
         releaseBody();
         endStream();
         io.close();

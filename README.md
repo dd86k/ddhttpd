@@ -10,6 +10,7 @@ Why?
 
 Features:
 - Keep-alive, pipelining, chunked request bodies, `Expect: 100-continue`
+- Streamed uploads, to a file or another program without holding them in memory
 - Streamed responses (chunked, or with a known length), server-sent events
 - HTTPS and WSS through OpenSSL 3 (optional, the default build has no dependencies)
 - Exact and pattern routes (`/user/:id`)
@@ -55,7 +56,7 @@ server.get("/count", (ref HTTPRequest req)
 
 ## Refusing requests early
 
-Request bodies are held in memory, so a large `maxUploadSize` lets anyone use
+Request bodies are held in memory by default, so a large `maxUploadSize` lets anyone use
 that much per connection. `requestCheck` runs once the headers are in, before
 the body is read and before `100 Continue`. Keep the server limit small and
 raise it for those who logged in:
@@ -80,6 +81,48 @@ server.maxUploadSize(64 * 1024)
 Returning false without a reply answers 403. The check runs on the server
 thread for every request, so it should be quick. A refused request that has a
 body closes the connection.
+
+### Streaming uploads
+
+Bodies of that size are better kept out of memory. From the same `requestCheck`,
+`streamBody` passes the body to a writer as it arrives. Then either the second
+delegate replies, in place of a route, or the third cleans up after an upload
+that failed or was cut short:
+
+```d
+if (req.path == "/upload/file")
+{
+    string temp = text("upload-", randomUUID(), ".tmp");
+    File *file = new File(temp, "wb"); // a plain File closes too early
+    req.maxUploadSize(1024 * 1024 * 1024);
+    req.streamBody((const(ubyte)[] data)
+    {
+        file.rawWrite(data);
+        return data.length;
+    },
+    (ref HTTPRequest r)
+    {
+        file.close();
+        rename(temp, "upload.bin");
+        r.reply(201, HTTPReply.staticBuffer("stored"), ContentType.textPlain);
+    },
+    ()
+    {
+        file.close();
+        remove(temp);
+    });
+}
+return true;
+```
+
+The writer returns how many bytes it took and gets the rest again. For a pipe
+to another program, make it non-blocking, return what `write` took, and
+`STREAM_WAIT` when it is full. That pauses the client, so memory use stays the
+same however slow the program is. `STREAM_ABORT` drops the connection, and an
+exception is answered like one from a route handler.
+
+NOTE: D closes a `File` when the function it was declared in returns, even if a
+delegate still uses it. Allocate it with `new`, as above.
 
 ## Client address
 

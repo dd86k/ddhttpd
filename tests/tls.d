@@ -303,6 +303,27 @@ void testStreaming()
     check(r.status == 200 && r.body_ == "hello", "keep-alive after stream failed");
 }
 
+void testStreamBody()
+{
+    writeln("test: streamed request bodies");
+    Client c = Client.open();
+    scope(exit) c.close();
+    // Sizes around TLS records and the read buffer of the server
+    foreach (size_t size; [1, 5001, 12_288, 16_384, 500_000])
+    {
+        char[] data = new char[](size);
+        size_t sum;
+        foreach (i, ref char ch; data)
+        {
+            ch = cast(char)('a' + i * 7 % 26);
+            sum = sum * 31 + ch;
+        }
+        c.send(text("POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: ", size, "\r\n\r\n", data));
+        Response r = c.read();
+        check(r.status == 200 && r.body_ == text(size, " ", sum), text(size, " bytes: ", r));
+    }
+}
+
 void testWebSocket()
 {
     writeln("test: websocket over TLS");
@@ -446,6 +467,30 @@ void main()
     HTTPServer server = new HTTPServer()
         .tls(certFile, keyFile)
         .connectionTimeout(2)
+        .requestCheck((ref HTTPRequest req)
+        {
+            if (req.path != "/upload")
+                return true;
+            size_t sum, size;
+            bool waited;
+            req.maxUploadSize(0);
+            req.streamBody((const(ubyte)[] data)
+            {
+                waited = waited == false;
+                if (waited)
+                    return STREAM_WAIT;
+                size_t n = data.length < 5001 ? data.length : 5001;
+                foreach (ubyte b; data[0 .. n])
+                    sum = sum * 31 + b;
+                size += n;
+                return n;
+            },
+            (ref HTTPRequest r)
+            {
+                r.reply(200, HTTPReply.copyBuffer(text(size, " ", sum)), "text/plain");
+            });
+            return true;
+        })
         .get("/", (ref HTTPRequest req)
         {
             req.reply(200, HTTPReply.staticBuffer("hello"), "text/plain");
@@ -493,6 +538,7 @@ void main()
     testPipelineFlood();
     testLargeEcho();
     testStreaming();
+    testStreamBody();
     testWebSocket();
     testPlainOnTlsPort();
     testHandshakeTimeout();

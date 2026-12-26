@@ -3,6 +3,7 @@
 /// NOTE: Declared in the ddhttpd package to reach the package(ddhttpd) parser.
 module ddhttpd.fuzz;
 
+import core.atomic : atomicLoad, atomicOp;
 import core.time : dur;
 static import std.file;
 import std.conv : text;
@@ -189,6 +190,8 @@ ChunkedDecoder.Result feedInSteps(const(ubyte)[] data, size_t step,
 /// answers a plain request on another.
 void serveTarget(const(ubyte)[] data)
 {
+    // Streamed uploads, and how often one ended
+    shared int uploads, ended;
     HTTPServer server = new HTTPServer()
         .maxUploadSize(1 << 20)
         .connectionTimeout(2)
@@ -196,6 +199,27 @@ void serveTarget(const(ubyte)[] data)
         {
             if (req.method == "POST")
                 req.maxUploadSize(1 << 16);
+            if (req.path == "/upload")
+            {
+                size_t size;
+                bool waited;
+                atomicOp!"+="(uploads, 1);
+                req.streamBody((const(ubyte)[] data)
+                {
+                    waited = waited == false;
+                    if (waited)
+                        return STREAM_WAIT;
+                    size_t n = data.length < 3 ? data.length : 3;
+                    size += n;
+                    return n;
+                },
+                (ref HTTPRequest r)
+                {
+                    atomicOp!"+="(ended, 1);
+                    answer(r, text(size));
+                },
+                () { atomicOp!"+="(ended, 1); });
+            }
             return req.path != "/user/42";
         })
         .get("/", (ref HTTPRequest req) => answer(req, "ok"))
@@ -204,6 +228,7 @@ void serveTarget(const(ubyte)[] data)
         .get("/q", (ref HTTPRequest req) => answer(req, req.query("a")))
         .get("/s", (ref HTTPRequest req) => streamFive(req));
     server.start("127.0.0.1", 0);
+    scope(success) check(atomicLoad(ended) == atomicLoad(uploads), text(uploads, " uploads, ", ended, " ended"));
     scope(exit) server.stop();
     ushort port = server.port;
 
@@ -353,6 +378,9 @@ immutable string[] SEEDS = [
     "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" ~
         "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nTrailer: v\r\n\r\n",
     "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc",
+    "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world" ~
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" ~
+        "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n",
     "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /q?a=2 HTTP/1.1\r\nHost: x\r\n\r\n" ~
         "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi",
     "\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nX-A:  padded \t\r\nX-B:\r\n\r\n",

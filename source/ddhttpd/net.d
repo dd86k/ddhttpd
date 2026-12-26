@@ -222,6 +222,19 @@ bool peerGone(socket_t s)
     }
 }
 
+/// Bytes a peer reported by peerGone sent that are still to be read from s.
+size_t unreadBytes(socket_t s)
+{
+    version (linux)
+    {
+        import core.sys.posix.sys.ioctl : FIONREAD, ioctl;
+        int n;
+        return ioctl(s, FIONREAD, &n) == 0 && n > 0 ? n : 0;
+    }
+    else
+        return 0; // peerGone only sees the end once there are none
+}
+
 /// Stop sending on s, leaving it open for reading.
 void shutdownWrite(socket_t s)
 {
