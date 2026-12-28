@@ -15,7 +15,7 @@ import ddhttpd.websocket : WebSocketConnection, ws_compute_accept, ws_start;
 public import ddhttpd.daemon : StreamReader, StreamWriter, STREAM_WAIT, STREAM_ABORT;
 
 /// Printable ddhttpd version
-enum DDHTTPD_VERSION = "0.2.1";
+enum DDHTTPD_VERSION = "0.2.2";
 
 /// Route handler. Returning without a reply answers 500.
 alias RequestHandler = void delegate(ref HTTPRequest);
