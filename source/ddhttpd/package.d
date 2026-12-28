@@ -1,3 +1,3 @@
 module ddhttpd;
 
-public import ddhttpd.server, ddhttpd.utils, ddhttpd.websocket;
+public import ddhttpd.multipart, ddhttpd.server, ddhttpd.utils, ddhttpd.websocket;

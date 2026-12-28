@@ -98,6 +98,7 @@ void parseTarget(const(ubyte)[] data)
     check(percentDecode(text_, false).length <= text_.length, "decoded text grew");
     queryArgument(text_, "a");
     queryArgument(text_, "");
+    checkMultipart(data, data.length ? data[0] : 0);
 }
 
 /// Check a parse outcome: an error status, or a head made of slices of block.
@@ -165,6 +166,61 @@ void checkChunked(const(ubyte)[] data, ubyte split)
         if (r == ChunkedDecoder.Result.done)
             check(total == used, text("consumed ", total, " in steps of ", step, ", ", used, " whole"));
     }
+}
+
+/// Parse data as a form with the boundary "x" whole, byte by byte and in steps from split,
+/// then compare what was called.
+void checkMultipart(const(ubyte)[] data, ubyte split)
+{
+    string whole = parseForm(data, data.length + 1);
+    foreach (size_t step; [1, split % 13 + 2])
+        check(parseForm(data, step) == whole, text("form differs in steps of ", step));
+
+    // Content-Type comes from the client too
+    try
+        new MultipartParser(cast(const(char)[])data);
+    catch (HTTPServerException ex)
+        check(ex.status == 400 || ex.status == 415, text("unexpected status ", ex.status));
+}
+
+/// Parse data step bytes at a time. Every call that made, and how it ended.
+string parseForm(const(ubyte)[] data, size_t step)
+{
+    string calls;
+    bool open;
+    MultipartParser form = new MultipartParser("multipart/form-data; boundary=x")
+        .maxParts(20)
+        .onPart((ref const(MultipartPart) part)
+        {
+            check(open == false, "part within a part");
+            check(part.name !is null, "part without a name");
+            open = true;
+            calls ~= text("[", part, "]");
+        })
+        .onData((const(ubyte)[] piece)
+        {
+            check(open && piece.length > 0, "data without a part, or empty");
+            calls ~= cast(const(char)[])piece;
+        })
+        .onEnd(()
+        {
+            check(open, "end without a part");
+            open = false;
+            calls ~= "[end]";
+        });
+    try
+    {
+        for (size_t i; i < data.length; i += step)
+            form.write(data[i .. i + step < data.length ? i + step : data.length]);
+        form.finish();
+    }
+    catch (HTTPServerException ex)
+    {
+        check(ex.status == 400 || ex.status == 413, text("unexpected status ", ex.status));
+        return text(calls, "[", ex.status, "]");
+    }
+    check(open == false, "form ended within a part");
+    return calls;
 }
 
 /// Feed data step bytes at a time the way a connection does, keeping unconsumed
@@ -386,6 +442,11 @@ immutable string[] SEEDS = [
     "\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nX-A:  padded \t\r\nX-B:\r\n\r\n",
     "GET /s HTTP/1.1\r\nHost: x\r\n\r\nGET /s HTTP/1.0\r\n\r\n",
     "a\r\n0123456789\r\n0\r\n\r\n",
+    // Forms
+    "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n" ~
+        "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"%22b\\\"\"\r\n" ~
+        "Content-Type: text/plain\r\n\r\nx\r\n--\r\n-x\r\n--x--\r\n",
+    "Multipart/Form-Data; charset=utf-8; boundary=\"a b;c\"",
     // WebSocket frames, masked with 01 02 03 04: text, fragments around a ping, close
     "\x81\x82\x01\x02\x03\x04\x69\x6b",
     "\x01\x82\x01\x02\x03\x04\x69\x6b\x89\x81\x01\x02\x03\x04\x71" ~

@@ -11,6 +11,7 @@ Why?
 Features:
 - Keep-alive, pipelining, chunked request bodies, `Expect: 100-continue`
 - Streamed uploads, to a file or another program without holding them in memory
+- Forms with files (`multipart/form-data`), parsed as they arrive
 - Streamed responses (chunked, or with a known length), server-sent events
 - HTTPS and WSS through OpenSSL 3 (optional, the default build has no dependencies)
 - Exact and pattern routes (`/user/:id`)
@@ -123,6 +124,53 @@ exception is answered like one from a route handler.
 
 NOTE: D closes a `File` when the function it was declared in returns, even if a
 delegate still uses it. Allocate it with `new`, as above.
+
+### Forms with files
+
+`MultipartParser` splits a `multipart/form-data` body into its parts and stores none
+of them. `onPart` gets the name, file name and type of each, `onData` its content in
+pieces, and `onEnd` runs after. What to keep in memory or write to disk is up to them:
+
+```d
+if (req.path == "/upload/form")
+{
+    string[string] fields;
+    string field;
+    File *file = new File;
+    MultipartParser form = new MultipartParser(req.header("Content-Type"))
+        .onPart((ref const(MultipartPart) part)
+        {
+            field = part.name;
+            if (part.filename.length)
+                file.open(text("upload-", randomUUID(), ".tmp"), "wb");
+        })
+        .onData((const(ubyte)[] data)
+        {
+            if (file.isOpen)
+                file.rawWrite(data);
+            else
+                fields[field] ~= cast(const(char)[])data;
+        })
+        .onEnd(() { file.close(); });
+    req.maxUploadSize(1024 * 1024 * 1024);
+    req.streamBody(&form.write, (ref HTTPRequest r)
+    {
+        form.finish(); // throws if the form was cut short
+        r.reply(201, HTTPReply.staticBuffer("stored"), ContentType.textPlain);
+    },
+    () { file.close(); }); // and remove what was written
+}
+return true;
+```
+
+In a route handler, for forms small enough to be in memory already, call
+`form.write(req.payload)` and then `form.finish()`.
+
+The upload limit is for the whole form, so limit the fields kept in memory in
+`onData`. `maxParts` limits how many parts there are, 1000 by default.
+
+NOTE: `filename` is whatever the client sent, such as `../../etc/passwd`. Never use
+it as a path.
 
 ## Client address
 

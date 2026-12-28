@@ -665,8 +665,6 @@ unittest
     assert(hasToken("", "close") == false);
 }
 
-private:
-
 /// Split the line ending at the first CRLF off rest. False on a bare CR or LF,
 /// or when no CRLF is left.
 bool nextLine(ref const(char)[] rest, out const(char)[] line)
@@ -678,6 +676,19 @@ bool nextLine(ref const(char)[] rest, out const(char)[] line)
     rest = rest[eol + 2 .. $];
     return true;
 }
+
+/// s without leading and trailing spaces and tabs.
+const(char)[] trimWhitespace(const(char)[] s)
+{
+    size_t a, b = s.length;
+    while (a < b && (s[a] == ' ' || s[a] == '\t'))
+        ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t'))
+        --b;
+    return s[a .. b];
+}
+
+private:
 
 /// Index of the CRLF ending the first line of buf, -1 if none yet, or -2 on a
 /// bare CR or LF.
@@ -865,17 +876,6 @@ bool decodedEquals(const(char)[] enc, const(char)[] key)
             return false;
     }
     return k == key.length;
-}
-
-/// s without leading and trailing spaces and tabs.
-const(char)[] trimWhitespace(const(char)[] s)
-{
-    size_t a, b = s.length;
-    while (a < b && (s[a] == ' ' || s[a] == '\t'))
-        ++a;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t'))
-        --b;
-    return s[a .. b];
 }
 
 /// Value of hex digit c, or -1.

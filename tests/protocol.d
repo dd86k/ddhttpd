@@ -1378,6 +1378,69 @@ int upgradeStatus(ushort p, string path, string lines)
     return c.read().status;
 }
 
+void testMultipart()
+{
+    writeln("test: multipart forms");
+    /// Parser that writes down the parts of a form in result.
+    MultipartParser parser(ref HTTPRequest req, string *result)
+    {
+        return new MultipartParser(req.header("Content-Type"))
+            .onPart((ref const(MultipartPart) part) { *result ~= text(part.name, "|", part.filename, "="); })
+            .onData((const(ubyte)[] data) { *result ~= cast(const(char)[])data; })
+            .onEnd(() { *result ~= ";"; });
+    }
+    HTTPServer forms = new HTTPServer()
+        .requestCheck((ref HTTPRequest req)
+        {
+            if (req.path != "/stream")
+                return true;
+            string result;
+            MultipartParser form = parser(req, &result);
+            req.streamBody(&form.write, (ref HTTPRequest r)
+            {
+                form.finish();
+                r.reply(200, HTTPReply.copyBuffer(result), "text/plain");
+            });
+            return true;
+        })
+        .post("/memory", (ref HTTPRequest req)
+        {
+            string result;
+            MultipartParser form = parser(req, &result);
+            form.write(req.payload);
+            form.finish();
+            req.reply(200, HTTPReply.copyBuffer(result), "text/plain");
+        });
+    forms.start("127.0.0.1", 0);
+    scope(exit) forms.stop();
+
+    enum FORM = "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n"~
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n"~
+        "Content-Type: application/octet-stream\r\n\r\n";
+    // Longer than what the server reads at once
+    string content = streamPattern(200_000) ~ "\r\n--\r\n";
+    foreach (string path; ["/memory", "/stream"])
+    {
+        /// Response to a form, sent with a type.
+        Response post(string form, string type = "multipart/form-data; boundary=b")
+        {
+            Client c = Client.open(forms.port);
+            scope(exit) c.close();
+            c.send(text("POST ", path, " HTTP/1.1\r\nHost: t\r\nContent-Type: ", type,
+                "\r\nTransfer-Encoding: chunked\r\n\r\n", chunked(form, 4099)));
+            return c.read();
+        }
+        Response r = post(FORM ~ content ~ "\r\n--b--\r\n");
+        check(r.status == 200 && r.body_ == "note|=hi;f|a.bin=" ~ content ~ ";", text(path, ": ", r.status));
+        r = post(FORM ~ "cut short");
+        check(r.status == 400, text(path, " cut short: ", r.status));
+        r = post("--b\r\n\r\n");
+        check(r.status == 400, text(path, " malformed: ", r.status));
+        r = post(FORM, "text/plain");
+        check(r.status == 415, text(path, " other type: ", r.status));
+    }
+}
+
 void testWebSocketUpgrade()
 {
     writeln("test: websocket upgrade checks");
@@ -1594,6 +1657,7 @@ void main()
     testRequestCheck();
     testStreamBody();
     testStreamBodyClient();
+    testMultipart();
 
     writeln();
     if (failures > 0)
